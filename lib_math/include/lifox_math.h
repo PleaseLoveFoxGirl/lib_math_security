@@ -38,12 +38,16 @@ uint32_t lifox_rng_below(uint32_t bound);
 int lifox_consttime_compare(const void *a, const void *b, size_t len);
 void lifox_secure_zero(void *p, size_t len);
 
-/* ---------- ChaCha20 core ---------- */
+/* ---------- ChaCha20 / HChaCha20 (RFC 8439 building blocks) ---------- */
 void lifox_chacha20_block(const uint8_t key[32], uint32_t counter,
 			  const uint8_t nonce[12], uint8_t out[64]);
-void lifox_chacha20_xor(const uint8_t key[32], uint32_t counter,
-			const uint8_t nonce[12], const uint8_t *in,
-			uint8_t *out, size_t len);
+/* Returns -1 for invalid arguments or counter exhaustion.  Exact in-place
+ * operation is supported; partially overlapping buffers are not. */
+int lifox_chacha20_xor(const uint8_t key[32], uint32_t counter,
+		       const uint8_t nonce[12], const uint8_t *in,
+		       uint8_t *out, size_t len);
+void lifox_hchacha20(const uint8_t key[32], const uint8_t nonce[16],
+		     uint8_t out[32]);
 
 /* ---------- [T1] GF(2) blocked linear layer ---------- */
 typedef struct {
@@ -90,6 +94,7 @@ typedef struct {
 	uint32_t leaves;
 	uint8_t root[32];
 	uint32_t s0, s1, s2;
+	uint32_t finalized;
 	uint8_t leaf[4096];
 	uint32_t leaf_len;
 	uint8_t mmr[64][32];
@@ -113,6 +118,9 @@ int lifox_sample_subset(uint32_t n, uint32_t k, const uint8_t seed[32],
 /* ---------- [T7] TC-style cyclic trace combiner ---------- */
 void lifox_tc_hash(const void *data, size_t len, const uint8_t domain[16],
 		   uint8_t out[32]);
+
+/* Known-answer tests for the math primitives; 0 means pass. */
+int lifox_math_selftest(void);
 
 #ifdef __cplusplus
 }

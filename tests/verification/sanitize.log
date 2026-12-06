@@ -1,0 +1,28 @@
+make BUILD=build/sanitize \
+	CFLAGS="-O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer" \
+	check
+make[1]: Entering directory '/tmp/lib_math_security-rebuild'
+mkdir -p build/sanitize
+cc -Ilib_math/include -Ilib_security/include -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -Wall -Wextra -Wpedantic -Werror -std=c11 -c lib_math/src/lifox_math.c -o build/sanitize/lifox_math.o
+ar rcs build/sanitize/liblifox_math.a build/sanitize/lifox_math.o
+cc -Ilib_math/include -Ilib_security/include -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -Wall -Wextra -Wpedantic -Werror -std=c11 -c lib_security/src/lifox_security.c -o build/sanitize/lifox_security.o
+ar rcs build/sanitize/liblifox_security.a build/sanitize/lifox_security.o
+cc -Ilib_math/include -Ilib_security/include -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -Wall -Wextra -Wpedantic -Werror -std=c11 tests/test_lifox.c build/sanitize/lifox_math.o build/sanitize/lifox_security.o -o build/sanitize/test_core
+cc -Ilib_math/include -Ilib_security/include -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -Wall -Wextra -Wpedantic -Werror -std=c11 tests/test_io.c build/sanitize/lifox_math.o build/sanitize/lifox_security.o -o build/sanitize/test_io
+cc -Ilib_math/include -Ilib_security/include  -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -Wall -Wextra -Wpedantic -Werror -std=c11 tests/test_differential.c build/sanitize/lifox_math.o build/sanitize/lifox_security.o -lsodium  -o build/sanitize/test_differential
+cd build/sanitize && ./test_core
+PASS test_vectors
+PASS test_aead
+PASS test_generic
+PASS test_hetero
+PASS test_signature
+PASS test_integrity_math
+PASS test_fuzz_inputs
+CORE_RESULT failures=0
+cd build/sanitize && ./test_io
+PASS test_streams
+PASS test_files
+IO_RESULT failures=0
+cd build/sanitize && ./test_differential
+DIFF_RESULT aead=218 poly1305=18 chacha20=20 failures=0
+make[1]: Leaving directory '/tmp/lib_math_security-rebuild'

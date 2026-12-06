@@ -2,6 +2,8 @@
 /* Lifox portable math core: freestanding, no libc beyond integer types. */
 #include "../include/lifox_math.h"
 
+#define LFX_U64_MAX (~(uint64_t)0)
+
 #ifdef LIFOX_KERNEL
 #include <linux/slab.h>
 #endif
@@ -271,24 +273,62 @@ void lifox_chacha20_block(const uint8_t key[32], uint32_t counter,
 	lifox_secure_zero(st, sizeof(st));
 }
 
-void lifox_chacha20_xor(const uint8_t key[32], uint32_t counter,
-			const uint8_t nonce[12], const uint8_t *in,
-			uint8_t *out, size_t len)
+void lifox_hchacha20(const uint8_t key[32], const uint8_t nonce[16],
+		     uint8_t out[32])
+{
+	uint32_t x[16];
+	unsigned i;
+
+	x[0] = 0x61707865; x[1] = 0x3320646e;
+	x[2] = 0x79622d32; x[3] = 0x6b206574;
+	for (i = 0; i < 8; i++)
+		x[4 + i] = le32(key + i * 4);
+	for (i = 0; i < 4; i++)
+		x[12 + i] = le32(nonce + i * 4);
+	for (i = 0; i < 10; i++) {
+		chacha_qr(&x[0], &x[4], &x[8], &x[12]);
+		chacha_qr(&x[1], &x[5], &x[9], &x[13]);
+		chacha_qr(&x[2], &x[6], &x[10], &x[14]);
+		chacha_qr(&x[3], &x[7], &x[11], &x[15]);
+		chacha_qr(&x[0], &x[5], &x[10], &x[15]);
+		chacha_qr(&x[1], &x[6], &x[11], &x[12]);
+		chacha_qr(&x[2], &x[7], &x[8], &x[13]);
+		chacha_qr(&x[3], &x[4], &x[9], &x[14]);
+	}
+	for (i = 0; i < 4; i++) {
+		put_le32(out + i * 4, x[i]);
+		put_le32(out + 16 + i * 4, x[12 + i]);
+	}
+	lifox_secure_zero(x, sizeof(x));
+}
+
+int lifox_chacha20_xor(const uint8_t key[32], uint32_t counter,
+		       const uint8_t nonce[12], const uint8_t *in,
+		       uint8_t *out, size_t len)
 {
 	uint8_t block[64];
 	size_t off = 0;
+	size_t blocks;
 
+	if (!key || !nonce || (!in && len) || (!out && len))
+		return -1;
+	blocks = len / 64u + (len % 64u != 0);
+	if (blocks && (uint64_t)blocks >
+	    (uint64_t)(0xffffffffu - counter) + 1u)
+		return -1;
 	while (off < len) {
 		size_t take = len - off;
+		size_t i;
 
 		if (take > 64)
 			take = 64;
 		lifox_chacha20_block(key, counter++, nonce, block);
-		for (size_t i = 0; i < take; i++)
+		for (i = 0; i < take; i++)
 			out[off + i] = in[off + i] ^ block[i];
 		off += take;
 	}
 	lifox_secure_zero(block, sizeof(block));
+	return 0;
 }
 
 /* ---------------- GF(2) 64x64 ---------------- */
@@ -296,6 +336,8 @@ void lifox_gf2m_identity(lifox_gf2m *m)
 {
 	unsigned i;
 
+	if (!m)
+		return;
 	lfx_zero(m, sizeof(*m));
 	for (i = 0; i < 64; i++)
 		m->row[i] = 1ULL << i;
@@ -306,6 +348,8 @@ int lifox_gf2m_rank(const lifox_gf2m *m)
 	lifox_gf2m t;
 	unsigned r = 0, c, i;
 
+	if (!m)
+		return 0;
 	lfx_copy(&t, m, sizeof(t));
 	for (c = 0; c < 64 && r < 64; c++) {
 		unsigned pivot = 64;
@@ -337,6 +381,8 @@ int lifox_gf2m_random(lifox_gf2m *m)
 {
 	unsigned attempt;
 
+	if (!m)
+		return -1;
 	for (attempt = 0; attempt < 64; attempt++) {
 		if (lifox_rng_bytes(m, sizeof(*m)))
 			return -1;
@@ -348,8 +394,11 @@ int lifox_gf2m_random(lifox_gf2m *m)
 
 int lifox_gf2m_mul(const lifox_gf2m *a, const lifox_gf2m *b, lifox_gf2m *out)
 {
+	lifox_gf2m r;
 	unsigned i, k;
 
+	if (!a || !b || !out)
+		return -1;
 	for (i = 0; i < 64; i++) {
 		uint64_t acc = 0;
 
@@ -357,16 +406,20 @@ int lifox_gf2m_mul(const lifox_gf2m *a, const lifox_gf2m *b, lifox_gf2m *out)
 			if ((a->row[i] >> k) & 1)
 				acc ^= b->row[k];
 		}
-		out->row[i] = acc;
+		r.row[i] = acc;
 	}
+	*out = r;
 	return 0;
 }
 
 int lifox_gf2m_inv(const lifox_gf2m *m, lifox_gf2m *out)
 {
-	lifox_gf2m a = *m, inv;
+	lifox_gf2m a, inv;
 	unsigned r = 0, c, i;
 
+	if (!m || !out)
+		return -1;
+	a = *m;
 	lifox_gf2m_identity(&inv);
 	for (c = 0; c < 64 && r < 64; c++) {
 		unsigned pivot = 64;
@@ -406,9 +459,15 @@ uint64_t lifox_gf2m_apply(const lifox_gf2m *m, uint64_t x)
 	uint64_t acc = 0;
 	unsigned i;
 
+	if (!m)
+		return 0;
 	for (i = 0; i < 64; i++) {
-		if ((x >> i) & 1)
-			acc ^= m->row[i];
+		uint64_t v = m->row[i] & x;
+		uint32_t parity;
+
+		v ^= v >> 32; v ^= v >> 16; v ^= v >> 8; v ^= v >> 4;
+		parity = (0x6996u >> (v & 0xfu)) & 1u;
+		acc ^= (uint64_t)parity << i;
 	}
 	return acc;
 }
@@ -420,6 +479,26 @@ uint64_t lifox_gf2m_apply(const lifox_gf2m *m, uint64_t x)
  * to 1.0 (0x01000000); structured input pushes it well above 1.5.
  */
 #define LFX_PFR_ONE (1u << 24)
+/* floor(c * 65536 / den), without requiring a 128-bit intermediate. */
+static uint64_t pfr_scale(uint64_t c, uint64_t den)
+{
+	uint64_t base = (c / den) * 65536u;
+	uint64_t frac = 0;
+	uint64_t rem = c % den;
+	unsigned i;
+
+	for (i = 0; i < 16; i++) {
+		frac <<= 1;
+		if (rem >= den - rem) {
+			rem -= den - rem;
+			frac |= 1u;
+		} else {
+			rem += rem;
+		}
+	}
+	return base + frac;
+}
+
 uint64_t lifox_pfr_energy(const uint8_t *data, size_t len)
 {
 	uint32_t hist[256];
@@ -428,29 +507,27 @@ uint64_t lifox_pfr_energy(const uint8_t *data, size_t len)
 
 	if (!len)
 		return LFX_PFR_ONE;
+	if (!data || len > 0xffffffffu)
+		return 0;
 	lfx_zero(hist, sizeof(hist));
 	for (size_t i = 0; i < len; i++)
 		hist[data[i]]++;
 
 	n2 = (uint64_t)len * (uint64_t)len;
-	if (!n2)
-		return LFX_PFR_ONE;
-	/* u_s = c_s * 2^16 / n^2, computed without 64-bit overflow */
 	for (s = 0; s < 256; s++) {
 		uint64_t c = 0, u;
 
 		for (v = 0; v < 256; v++)
 			c += (uint64_t)hist[v] * hist[(s - v) & 255];
-		u = (c / n2) * 65536u + ((c % n2) * 65536u) / n2;
+		u = pfr_scale(c, n2);
 		acc += u * u;
 	}
-	/* ratio * 2^24 == sum(u_s^2), since u_s = c_s * 2^16 / n^2 */
 	return acc;
 }
 
 int lifox_pfr_health(const uint8_t *data, size_t len)
 {
-	if (len < 64)
+	if (!data || len < 64 || len > 0xffffffffu)
 		return -1;
 	return lifox_pfr_energy(data, len) < (LFX_PFR_ONE + LFX_PFR_ONE / 2) ?
 	       0 : -1;
@@ -635,7 +712,8 @@ static void regularity_push_leaf(lifox_regularity *d)
 
 int lifox_regularity_update(lifox_regularity *d, const uint8_t *data, size_t len)
 {
-	if (!d)
+	if (!d || (!data && len) || d->finalized || !d->chunk ||
+	    d->chunk > 4096 || (uint64_t)len > LFX_U64_MAX - d->len)
 		return -1;
 	d->len += len;
 	while (len) {
@@ -647,18 +725,26 @@ int lifox_regularity_update(lifox_regularity *d, const uint8_t *data, size_t len
 		d->leaf_len += (uint32_t)take;
 		data += take;
 		len -= take;
-		if (d->leaf_len == d->chunk)
+		if (d->leaf_len == d->chunk) {
+			if (d->leaves == 0xffffffffu || d->mmr_n >= 64)
+				return -1;
 			regularity_push_leaf(d);
+		}
 	}
 	return 0;
 }
 
 int lifox_regularity_final(lifox_regularity *d)
 {
-	if (!d)
+	if (!d || !d->chunk || d->chunk > 4096)
 		return -1;
-	if (d->leaf_len)
+	if (d->finalized)
+		return 0;
+	if (d->leaf_len) {
+		if (d->leaves == 0xffffffffu || d->mmr_n >= 64)
+			return -1;
 		regularity_push_leaf(d);
+	}
 	if (!d->mmr_n) {
 		lifox_sha256("", 0, d->root);
 	} else {
@@ -672,6 +758,7 @@ int lifox_regularity_final(lifox_regularity *d)
 			lifox_sha256(cat, 64, d->root);
 		}
 	}
+	d->finalized = 1;
 	return 0;
 }
 
@@ -697,8 +784,12 @@ int lifox_regularity_verify(const uint8_t *data, size_t len,
 	uint32_t ds0, ds1;
 	int rc;
 
-	if (!d || !t)
+	if (!t)
 		return -1;
+	if (!d || !d->finalized || (!data && len)) {
+		rc = -1;
+		goto out;
+	}
 	if (lifox_regularity_digest(data, len, d->chunk, t)) {
 		rc = -1;
 		goto out;
@@ -733,68 +824,61 @@ out:
 }
 
 /* ---------------- Integrable subset sampling ---------------- */
-static uint32_t subset_key(const uint8_t seed[32], uint32_t i)
+static uint32_t subset_word(const uint8_t seed[32], uint64_t counter)
 {
 	uint8_t nonce[12], blk[64];
 
 	lfx_zero(nonce, sizeof(nonce));
-	lifox_chacha20_block(seed, i, nonce, blk);
+	put_le32(nonce, (uint32_t)(counter >> 32));
+	lifox_chacha20_block(seed, (uint32_t)counter, nonce, blk);
 	return le32(blk);
+}
+
+static uint32_t subset_below(const uint8_t seed[32], uint64_t *counter,
+			     uint32_t bound)
+{
+	uint32_t threshold = (uint32_t)(-bound) % bound;
+	uint32_t v;
+
+	do {
+		v = subset_word(seed, (*counter)++);
+	} while (v < threshold);
+	return v % bound;
 }
 
 int lifox_sample_subset(uint32_t n, uint32_t k, const uint8_t seed[32],
 			uint32_t *out, uint32_t cap)
 {
+	uint64_t counter = 0;
 	uint32_t count = 0, i;
+	uint32_t j;
 
-	if (!out || !k || k > cap)
-		return -1;
 	if (k > n)
 		k = n;
+	if (!seed || (k && (!out || k > cap)))
+		return -1;
+	if (!k)
+		return 0;
 
-	for (i = 0; i < n; i++) {
-		uint32_t key = subset_key(seed, i);
+	/* Floyd's algorithm: exact sampling without replacement, O(k) space. */
+	for (j = n - k; j < n; j++) {
+		uint32_t t = subset_below(seed, &counter, j + 1u);
+		uint32_t p;
 
-		if (count < k) {
-			uint32_t j = count++;
-
-			while (j > 0 && subset_key(seed, out[j - 1]) > key) {
-				out[j] = out[j - 1];
-				j--;
-			}
-			out[j] = i;
-		} else {
-			uint32_t min_pos = 0, min_key = subset_key(seed, out[0]);
-			uint32_t j;
-
-			for (j = 1; j < k; j++) {
-				uint32_t kj = subset_key(seed, out[j]);
-
-				if (kj < min_key) {
-					min_key = kj;
-					min_pos = j;
-				}
-			}
-			if (key > min_key) {
-				j = min_pos;
-				while (j > 0 && subset_key(seed, out[j - 1]) > key) {
-					out[j] = out[j - 1];
-					j--;
-				}
-				out[j] = i;
-			}
-		}
+		for (p = 0; p < count && out[p] != t; p++)
+			;
+		out[count] = p < count ? j : t;
+		count++;
 	}
 	for (i = 1; i < count; i++) {
-		if (out[i] < out[i - 1]) {
-			uint32_t tmp = out[i], j = i;
+		uint32_t tmp = out[i];
+		uint32_t p = i;
 
-			while (j > 0 && out[j - 1] > tmp) {
-				out[j] = out[j - 1];
-				j--;
-			}
-			out[j] = tmp;
+		while (p > 0 && out[p - 1] > tmp) {
+			out[p] = out[p - 1];
+			p--;
 		}
+		out[p] = tmp;
 	}
 	return (int)count;
 }
@@ -848,5 +932,90 @@ void lifox_tc_hash(const void *data, size_t len, const uint8_t domain[16],
 		put_le64(out + i * 8, st[i]);
 	lifox_secure_zero(st, sizeof(st));
 	lifox_secure_zero(blk, sizeof(blk));
+}
+
+int lifox_math_selftest(void)
+{
+	static const uint8_t sha_empty[32] = {
+		0xe3,0xb0,0xc4,0x42,0x98,0xfc,0x1c,0x14,
+		0x9a,0xfb,0xf4,0xc8,0x99,0x6f,0xb9,0x24,
+		0x27,0xae,0x41,0xe4,0x64,0x9b,0x93,0x4c,
+		0xa4,0x95,0x99,0x1b,0x78,0x52,0xb8,0x55
+	};
+	static const uint8_t chacha_nonce[12] = {
+		0,0,0,9,0,0,0,0x4a,0,0,0,0
+	};
+	static const uint8_t chacha_expect[64] = {
+		0x10,0xf1,0xe7,0xe4,0xd1,0x3b,0x59,0x15,
+		0x50,0x0f,0xdd,0x1f,0xa3,0x20,0x71,0xc4,
+		0xc7,0xd1,0xf4,0xc7,0x33,0xc0,0x68,0x03,
+		0x04,0x22,0xaa,0x9a,0xc3,0xd4,0x6c,0x4e,
+		0xd2,0x82,0x64,0x46,0x07,0x9f,0xaa,0x09,
+		0x14,0xc2,0xd7,0x05,0xd9,0x8b,0x02,0xa2,
+		0xb5,0x12,0x9c,0xd1,0xde,0x16,0x4e,0xb9,
+		0xcb,0xd0,0x83,0xe8,0xa2,0x50,0x3c,0x4e
+	};
+	static const uint8_t hnonce[16] = {
+		0,0,0,9,0,0,0,0x4a,0,0,0,0,0x31,0x41,0x59,0x27
+	};
+	static const uint8_t hexpect[32] = {
+		0x82,0x41,0x3b,0x42,0x27,0xb2,0x7b,0xfe,
+		0xd3,0x0e,0x42,0x50,0x8a,0x87,0x7d,0x73,
+		0xa0,0xf9,0xe4,0xd5,0x8a,0x74,0xa8,0x53,
+		0xc1,0x2e,0xc4,0x13,0x26,0xd3,0xec,0xdc
+	};
+	uint8_t key[32], out[64];
+	lifox_gf2m a, b, c;
+#ifdef LIFOX_KERNEL
+	lifox_regularity *dig = kmalloc(sizeof(*dig), GFP_KERNEL);
+#else
+	lifox_regularity dig_store;
+	lifox_regularity *dig = &dig_store;
+#endif
+	unsigned i;
+	int rc = 0;
+
+	if (!dig)
+		return -7;
+
+	for (i = 0; i < 32; i++)
+		key[i] = (uint8_t)i;
+	lifox_sha256(NULL, 0, out);
+	if (lifox_consttime_compare(out, sha_empty, 32)) {
+		rc = -1;
+		goto out;
+	}
+	lifox_chacha20_block(key, 1, chacha_nonce, out);
+	if (lifox_consttime_compare(out, chacha_expect, 64)) {
+		rc = -2;
+		goto out;
+	}
+	lifox_hchacha20(key, hnonce, out);
+	if (lifox_consttime_compare(out, hexpect, 32)) {
+		rc = -3;
+		goto out;
+	}
+
+	lifox_gf2m_identity(&a);
+	lifox_gf2m_identity(&b);
+	a.row[0] ^= a.row[1]; a.row[7] ^= a.row[6];
+	b.row[3] ^= b.row[9]; b.row[11] ^= b.row[2];
+	if (lifox_gf2m_mul(&a, &b, &c)) {
+		rc = -4;
+		goto out;
+	}
+	if (lifox_gf2m_apply(&c, 0x123456789abcdef0ULL) !=
+	    lifox_gf2m_apply(&a, lifox_gf2m_apply(&b, 0x123456789abcdef0ULL))) {
+		rc = -5;
+		goto out;
+	}
+	if (lifox_regularity_digest((const uint8_t *)"abc", 3, 2, dig) ||
+	    lifox_regularity_verify((const uint8_t *)"abc", 3, dig, NULL))
+		rc = -6;
+out:
+#ifdef LIFOX_KERNEL
+	kfree(dig);
+#endif
+	return rc;
 }
 

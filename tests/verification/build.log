@@ -1,0 +1,9 @@
+rm -rf build
+mkdir -p build
+cc -Ilib_math/include -Ilib_security/include -O2 -g -Wall -Wextra -Wpedantic -Werror -std=c11 -c lib_math/src/lifox_math.c -o build/lifox_math.o
+ar rcs build/liblifox_math.a build/lifox_math.o
+cc -Ilib_math/include -Ilib_security/include -O2 -g -Wall -Wextra -Wpedantic -Werror -std=c11 -c lib_security/src/lifox_security.c -o build/lifox_security.o
+ar rcs build/liblifox_security.a build/lifox_security.o
+cc -Ilib_math/include -Ilib_security/include -O2 -g -Wall -Wextra -Wpedantic -Werror -std=c11 tests/test_lifox.c build/lifox_math.o build/lifox_security.o -o build/test_core
+cc -Ilib_math/include -Ilib_security/include -O2 -g -Wall -Wextra -Wpedantic -Werror -std=c11 tests/test_io.c build/lifox_math.o build/lifox_security.o -o build/test_io
+cc -Ilib_math/include -Ilib_security/include  -O2 -g -Wall -Wextra -Wpedantic -Werror -std=c11 tests/test_differential.c build/lifox_math.o build/lifox_security.o -lsodium  -o build/test_differential

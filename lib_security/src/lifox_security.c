@@ -1,14 +1,28 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 /* Lifox portable security core: AEAD, heteromorphic envelope, signatures,
  * integrity and stream/file/string adapters.  Freestanding friendly. */
+#if !defined(LIFOX_FREESTANDING) && !defined(LIFOX_KERNEL) && !defined(_WIN32)
+#define _POSIX_C_SOURCE 200809L
+#endif
 #include "../include/lifox_security.h"
+
+#define LFX_U64_MAX (~(uint64_t)0)
+#define LFX_U32_MAX (~(uint32_t)0)
 
 #if !defined(LIFOX_FREESTANDING) && !defined(LIFOX_KERNEL)
 #include <stdio.h>
-#include <string.h>
+#ifdef _WIN32
+#include <windows.h>
+#include <io.h>
+#else
+#include <fcntl.h>
+#include <unistd.h>
+#endif
 #endif
 
 #define LFX_HETERO_MAGIC 0x4858464cu /* "LFXH" little endian */
+static int lfx_size_add(size_t a, size_t b, size_t *out);
+
 #define LFX_GENERIC_MAGIC 0x4758464cu /* "LFXG" little endian */
 #define LFX_MAX_IO (16u * 1024u * 1024u)
 
@@ -70,10 +84,18 @@ static void default_free(void *p) { (void)p; }
 static lifox_alloc_fn lfx_alloc = default_alloc;
 static lifox_free_fn lfx_free = default_free;
 
-void lifox_security_set_allocator(lifox_alloc_fn a, lifox_free_fn f)
+int lifox_security_set_allocator(lifox_alloc_fn a, lifox_free_fn f)
 {
-	lfx_alloc = a ? a : default_alloc;
-	lfx_free = f ? f : default_free;
+	if (!a != !f)
+		return LIFOX_ERR_ARG;
+	if (!a) {
+		lfx_alloc = default_alloc;
+		lfx_free = default_free;
+	} else {
+		lfx_alloc = a;
+		lfx_free = f;
+	}
+	return LIFOX_OK;
 }
 
 void *lifox_alloc(size_t n)
@@ -87,14 +109,14 @@ void lifox_free(void *p)
 		lfx_free(p);
 }
 
-/* Derive the RFC 8439 12-byte nonce from the 24-byte caller nonce. */
-static void nonce12(const uint8_t nonce[24], uint8_t out[12])
+/* XChaCha20 construction: HChaCha20(key, nonce[0..15]) and
+ * RFC 8439 nonce = zero32 || nonce[16..23]. */
+static void xchacha_params(const uint8_t key[32], const uint8_t nonce[24],
+			   uint8_t subkey[32], uint8_t out12[12])
 {
-	uint8_t h[32];
-
-	lifox_sha256(nonce, 24, h);
-	s_copy(out, h, 12);
-	lifox_secure_zero(h, sizeof(h));
+	lifox_hchacha20(key, nonce, subkey);
+	s_zero(out12, 12);
+	s_copy(out12 + 4, nonce + 16, 8);
 }
 
 /* ---------------- Poly1305 ---------------- */
@@ -102,6 +124,8 @@ typedef struct {
 	uint32_t r[5];
 	uint32_t h[5];
 	uint32_t pad[4];
+	uint8_t buffer[16];
+	size_t used;
 } poly1305_state;
 
 static void poly1305_init(poly1305_state *st, const uint8_t key[32])
@@ -116,6 +140,7 @@ static void poly1305_init(poly1305_state *st, const uint8_t key[32])
 	st->pad[1] = s_le32(key + 20);
 	st->pad[2] = s_le32(key + 24);
 	st->pad[3] = s_le32(key + 28);
+	st->used = 0;
 }
 
 static void poly1305_blocks(poly1305_state *st, const uint8_t *m, size_t bytes,
@@ -174,7 +199,8 @@ static void poly1305_mac(const uint8_t key[32], const uint8_t *msg,
 	poly1305_state st;
 	uint8_t block[16];
 	uint32_t h0, h1, h2, h3, h4, c, g0, g1, g2, g3, g4, mask;
-	uint32_t s0, s1, s2, s3;
+	uint32_t w0, w1, w2, w3;
+	uint64_t f;
 
 	poly1305_init(&st, key);
 	poly1305_blocks(&st, msg, len & ~(size_t)15, 1);
@@ -207,41 +233,186 @@ static void poly1305_mac(const uint8_t key[32], const uint8_t *msg,
 	h0 &= mask; h1 &= mask; h2 &= mask; h3 &= mask; h4 &= mask;
 	h0 |= g0; h1 |= g1; h2 |= g2; h3 |= g3; h4 |= g4;
 
-	s0 = s_le32(key + 16);
-	s1 = s_le32(key + 20);
-	s2 = s_le32(key + 24);
-	s3 = s_le32(key + 28);
-
-	h0 += s0 & 0x3ffffffu; c = h0 >> 26; h0 &= 0x3ffffffu;
-	h1 += ((s0 >> 26) | (s1 << 6)) & 0x3ffffffu; h1 += c;
-	c = h1 >> 26; h1 &= 0x3ffffffu;
-	h2 += ((s1 >> 20) | (s2 << 12)) & 0x3ffffffu; h2 += c;
-	c = h2 >> 26; h2 &= 0x3ffffffu;
-	h3 += ((s2 >> 14) | (s3 << 18)) & 0x3ffffffu; h3 += c;
-	c = h3 >> 26; h3 &= 0x3ffffffu;
-	h4 += ((s3 >> 8)) & 0x3ffffffu; h4 += c;
-	c = h4 >> 26; h4 &= 0x3ffffffu;
-	h0 += c * 5; c = h0 >> 26; h0 &= 0x3ffffffu; h1 += c;
-
-	h0 = (h0 | (h1 << 26)) & 0xffffffffu;
-	h1 = ((h1 >> 6) | (h2 << 20)) & 0xffffffffu;
-	h2 = ((h2 >> 12) | (h3 << 14)) & 0xffffffffu;
-	h3 = ((h3 >> 18) | (h4 << 8)) & 0xffffffffu;
-
-	s_put32(tag + 0, h0);
-	s_put32(tag + 4, h1);
-	s_put32(tag + 8, h2);
-	s_put32(tag + 12, h3);
+	w0 = (h0 | (h1 << 26)) & 0xffffffffu;
+	w1 = ((h1 >> 6) | (h2 << 20)) & 0xffffffffu;
+	w2 = ((h2 >> 12) | (h3 << 14)) & 0xffffffffu;
+	w3 = ((h3 >> 18) | (h4 << 8)) & 0xffffffffu;
+	f = (uint64_t)w0 + st.pad[0];
+	s_put32(tag + 0, (uint32_t)f);
+	f = (uint64_t)w1 + st.pad[1] + (f >> 32);
+	s_put32(tag + 4, (uint32_t)f);
+	f = (uint64_t)w2 + st.pad[2] + (f >> 32);
+	s_put32(tag + 8, (uint32_t)f);
+	f = (uint64_t)w3 + st.pad[3] + (f >> 32);
+	s_put32(tag + 12, (uint32_t)f);
 
 	lifox_secure_zero(&st, sizeof(st));
 	lifox_secure_zero(block, sizeof(block));
 }
 
-/* ---------------- AEAD ---------------- */
-static void pad16(uint8_t *buf, size_t *len)
+/* ---------------- Incremental Poly1305 and AEAD ---------------- */
+static void poly1305_update(poly1305_state *st, const uint8_t *m, size_t len)
 {
-	while (*len & 15)
-		buf[(*len)++] = 0;
+	if (!len)
+		return;
+	if (st->used) {
+		size_t take = 16 - st->used;
+
+		if (take > len)
+			take = len;
+		s_copy(st->buffer + st->used, m, take);
+		st->used += take;
+		m += take;
+		len -= take;
+		if (st->used == 16) {
+			poly1305_blocks(st, st->buffer, 16, 1);
+			st->used = 0;
+		}
+	}
+	if (len >= 16) {
+		size_t blocks = len & ~(size_t)15;
+
+		poly1305_blocks(st, m, blocks, 1);
+		m += blocks;
+		len -= blocks;
+	}
+	if (len) {
+		s_copy(st->buffer, m, len);
+		st->used = len;
+	}
+}
+
+static void poly1305_final(poly1305_state *st, uint8_t tag[16])
+{
+	uint8_t block[16];
+	uint32_t h0, h1, h2, h3, h4, c;
+	uint32_t g0, g1, g2, g3, g4, mask;
+	uint32_t w0, w1, w2, w3;
+	uint64_t f;
+
+	if (st->used) {
+		s_zero(block, sizeof(block));
+		s_copy(block, st->buffer, st->used);
+		block[st->used] = 1;
+		poly1305_blocks(st, block, 16, 0);
+	}
+	h0 = st->h[0]; h1 = st->h[1]; h2 = st->h[2];
+	h3 = st->h[3]; h4 = st->h[4];
+	c = h1 >> 26; h1 &= 0x3ffffffu;
+	h2 += c; c = h2 >> 26; h2 &= 0x3ffffffu;
+	h3 += c; c = h3 >> 26; h3 &= 0x3ffffffu;
+	h4 += c; c = h4 >> 26; h4 &= 0x3ffffffu;
+	h0 += c * 5; c = h0 >> 26; h0 &= 0x3ffffffu; h1 += c;
+	g0 = h0 + 5; c = g0 >> 26; g0 &= 0x3ffffffu;
+	g1 = h1 + c; c = g1 >> 26; g1 &= 0x3ffffffu;
+	g2 = h2 + c; c = g2 >> 26; g2 &= 0x3ffffffu;
+	g3 = h3 + c; c = g3 >> 26; g3 &= 0x3ffffffu;
+	g4 = h4 + c - (1u << 26);
+	mask = (g4 >> 31) - 1u;
+	g0 &= mask; g1 &= mask; g2 &= mask; g3 &= mask; g4 &= mask;
+	mask = ~mask;
+	h0 &= mask; h1 &= mask; h2 &= mask; h3 &= mask; h4 &= mask;
+	h0 |= g0; h1 |= g1; h2 |= g2; h3 |= g3; h4 |= g4;
+	w0 = (h0 | (h1 << 26)) & 0xffffffffu;
+	w1 = ((h1 >> 6) | (h2 << 20)) & 0xffffffffu;
+	w2 = ((h2 >> 12) | (h3 << 14)) & 0xffffffffu;
+	w3 = ((h3 >> 18) | (h4 << 8)) & 0xffffffffu;
+	f = (uint64_t)w0 + st->pad[0];
+	s_put32(tag, (uint32_t)f);
+	f = (uint64_t)w1 + st->pad[1] + (f >> 32);
+	s_put32(tag + 4, (uint32_t)f);
+	f = (uint64_t)w2 + st->pad[2] + (f >> 32);
+	s_put32(tag + 8, (uint32_t)f);
+	f = (uint64_t)w3 + st->pad[3] + (f >> 32);
+	s_put32(tag + 12, (uint32_t)f);
+	lifox_secure_zero(block, sizeof(block));
+	lifox_secure_zero(st, sizeof(*st));
+}
+
+int lifox_poly1305(const uint8_t key[32], const uint8_t *msg, size_t len,
+		   uint8_t tag[16])
+{
+	poly1305_state st;
+
+	if (!key || (!msg && len) || !tag)
+		return LIFOX_ERR_ARG;
+	poly1305_init(&st, key);
+	poly1305_update(&st, msg, len);
+	poly1305_final(&st, tag);
+	return LIFOX_OK;
+}
+
+typedef struct {
+	const uint8_t *data;
+	size_t len;
+} lfx_segment;
+
+static int aead_tag(const uint8_t otk[32], const lfx_segment *ads,
+		    size_t ad_count, const uint8_t *ct, size_t ctlen,
+		    uint8_t tag[16])
+{
+	poly1305_state st;
+	uint8_t zeros[16] = { 0 }, lengths[16];
+	uint64_t adlen = 0;
+	size_t i;
+
+	if ((!ct && ctlen) || ad_count > 8)
+		return LIFOX_ERR_ARG;
+	for (i = 0; i < ad_count; i++) {
+		if ((!ads[i].data && ads[i].len) ||
+		    (uint64_t)ads[i].len > LFX_U64_MAX - adlen)
+			return LIFOX_ERR_ARG;
+		adlen += (uint64_t)ads[i].len;
+	}
+	poly1305_init(&st, otk);
+	for (i = 0; i < ad_count; i++)
+		poly1305_update(&st, ads[i].data, ads[i].len);
+	poly1305_update(&st, zeros, (size_t)((16u - (adlen & 15u)) & 15u));
+	poly1305_update(&st, ct, ctlen);
+	poly1305_update(&st, zeros, (size_t)((16u - (ctlen & 15u)) & 15u));
+	s_put64(lengths, adlen);
+	s_put64(lengths + 8, (uint64_t)ctlen);
+	poly1305_update(&st, lengths, sizeof(lengths));
+	poly1305_final(&st, tag);
+	return LIFOX_OK;
+}
+
+static int aead_crypt(const uint8_t key[32], const uint8_t nonce[24],
+		      const lfx_segment *ads, size_t ad_count,
+		      const uint8_t *in, size_t len, uint8_t *out,
+		      uint8_t tag_out[16], const uint8_t tag_in[16], int decrypt)
+{
+	uint8_t subkey[32], n12[12], block[64], otk[32], expect[16];
+	int rc;
+
+	if (!key || !nonce || (!in && len) || (!out && len) ||
+	    (decrypt && !tag_in) || (!decrypt && !tag_out))
+		return LIFOX_ERR_ARG;
+	xchacha_params(key, nonce, subkey, n12);
+	lifox_chacha20_block(subkey, 0, n12, block);
+	s_copy(otk, block, 32);
+	if (decrypt) {
+		rc = aead_tag(otk, ads, ad_count, in, len, expect);
+		if (!rc && lifox_consttime_compare(expect, tag_in, 16))
+			rc = LIFOX_ERR_AUTH;
+		if (!rc && lifox_chacha20_xor(subkey, 1, n12, in, out, len))
+			rc = LIFOX_ERR_LIMIT;
+	} else {
+		rc = aead_tag(otk, ads, ad_count, NULL, 0, expect);
+		if (rc) {
+			/* Validate AD lengths before modifying the output. */
+		} else if (lifox_chacha20_xor(subkey, 1, n12, in, out, len)) {
+			rc = LIFOX_ERR_LIMIT;
+		} else {
+			rc = aead_tag(otk, ads, ad_count, out, len, tag_out);
+		}
+	}
+	lifox_secure_zero(subkey, sizeof(subkey));
+	lifox_secure_zero(n12, sizeof(n12));
+	lifox_secure_zero(block, sizeof(block));
+	lifox_secure_zero(otk, sizeof(otk));
+	lifox_secure_zero(expect, sizeof(expect));
+	return rc;
 }
 
 int lifox_aead_encrypt(const uint8_t key[32], const uint8_t nonce[24],
@@ -249,36 +420,9 @@ int lifox_aead_encrypt(const uint8_t key[32], const uint8_t nonce[24],
 		       const uint8_t *pt, size_t ptlen,
 		       uint8_t *ct, uint8_t tag[16])
 {
-	uint8_t n12[12], otk[32], block[64], *mac;
-	size_t maclen = 0;
+	lfx_segment seg = { ad, adlen };
 
-	if (!key || !nonce || (!ad && adlen) || (!pt && ptlen) || !ct || !tag)
-		return -1;
-	mac = (uint8_t *)lifox_alloc(adlen + ptlen + 48);
-	if (!mac)
-		return -1;
-	nonce12(nonce, n12);
-	lifox_chacha20_block(key, 0, n12, block);
-	s_copy(otk, block, 32);
-	lifox_chacha20_xor(key, 1, n12, pt, ct, ptlen);
-
-	s_copy(mac, ad, adlen);
-	maclen = adlen;
-	pad16(mac, &maclen);
-	s_copy(mac + maclen, ct, ptlen);
-	maclen += ptlen;
-	pad16(mac, &maclen);
-	s_put64(mac + maclen, adlen);
-	maclen += 8;
-	s_put64(mac + maclen, ptlen);
-	maclen += 8;
-
-	poly1305_mac(otk, mac, maclen, tag);
-	lifox_secure_zero(otk, sizeof(otk));
-	lifox_secure_zero(block, sizeof(block));
-	lifox_secure_zero(mac, maclen);
-	lifox_free(mac);
-	return 0;
+	return aead_crypt(key, nonce, &seg, 1, pt, ptlen, ct, tag, NULL, 0);
 }
 
 int lifox_aead_decrypt(const uint8_t key[32], const uint8_t nonce[24],
@@ -286,39 +430,9 @@ int lifox_aead_decrypt(const uint8_t key[32], const uint8_t nonce[24],
 		       const uint8_t *ct, size_t ctlen,
 		       const uint8_t tag[16], uint8_t *pt)
 {
-	uint8_t n12[12], otk[32], block[64], *mac, expect[16];
-	size_t maclen = 0;
-	int ret;
+	lfx_segment seg = { ad, adlen };
 
-	if (!key || !nonce || (!ad && adlen) || (!ct && ctlen) || !tag || !pt)
-		return -1;
-	mac = (uint8_t *)lifox_alloc(adlen + ctlen + 48);
-	if (!mac)
-		return -1;
-	nonce12(nonce, n12);
-	lifox_chacha20_block(key, 0, n12, block);
-	s_copy(otk, block, 32);
-
-	s_copy(mac, ad, adlen);
-	maclen = adlen;
-	pad16(mac, &maclen);
-	s_copy(mac + maclen, ct, ctlen);
-	maclen += ctlen;
-	pad16(mac, &maclen);
-	s_put64(mac + maclen, adlen);
-	maclen += 8;
-	s_put64(mac + maclen, ctlen);
-	maclen += 8;
-
-	poly1305_mac(otk, mac, maclen, expect);
-	ret = lifox_consttime_compare(expect, tag, 16) ? -2 : 0;
-	if (!ret)
-		lifox_chacha20_xor(key, 1, n12, ct, pt, ctlen);
-	lifox_secure_zero(otk, sizeof(otk));
-	lifox_secure_zero(block, sizeof(block));
-	lifox_secure_zero(mac, maclen);
-	lifox_free(mac);
-	return ret;
+	return aead_crypt(key, nonce, &seg, 1, ct, ctlen, pt, NULL, tag, 1);
 }
 
 /* ---------------- HMAC-SHA256 ---------------- */
@@ -357,7 +471,7 @@ void lifox_hmac_sha256(const uint8_t *key, size_t keylen,
 /* ---------------- Heteromorphic payload ---------------- */
 size_t lifox_hetero_payload_size(uint32_t blocks)
 {
-	if (blocks > LIFOX_HETERO_MAX_BLOCKS)
+	if (!blocks || blocks > LIFOX_HETERO_MAX_BLOCKS)
 		return 0;
 	return 40u + ((blocks + 7u) / 8u) + (size_t)blocks * 8u +
 	       (size_t)blocks * 64u;
@@ -374,22 +488,28 @@ static int hetero_parse(const uint8_t *p, size_t len, uint32_t *blocks,
 			const uint8_t **nonce, const uint8_t **dom,
 			const uint8_t **r, const uint8_t **ct)
 {
-	uint32_t b;
+	uint32_t b, expected;
 	size_t bitmap, total;
 
 	if (!p || len < 40 || s_le32(p) != LFX_HETERO_MAGIC || p[4] != 1)
-		return -1;
+		return LIFOX_ERR_FORMAT;
+	if ((p[5] & ~(LIFOX_HETERO_ADD_ALL | LIFOX_HETERO_XOR_ALL)) ||
+	    ((p[5] & LIFOX_HETERO_ADD_ALL) && (p[5] & LIFOX_HETERO_XOR_ALL)))
+		return LIFOX_ERR_FORMAT;
 	b = (uint32_t)p[6] | ((uint32_t)p[7] << 8);
 	if (!b || b > LIFOX_HETERO_MAX_BLOCKS)
-		return -1;
+		return LIFOX_ERR_FORMAT;
 	*orig_len = s_le32(p + 8);
 	*mask_count = s_le32(p + 12);
-	if (*orig_len > (size_t)b * 64u || !*mask_count)
-		return -1;
+	expected = *orig_len / 64u + (*orig_len % 64u != 0 ? 1u : 0u);
+	if (!expected)
+		expected = 1;
+	if (*orig_len > (size_t)b * 64u || !*mask_count || b != expected)
+		return LIFOX_ERR_FORMAT;
 	bitmap = (b + 7u) / 8u;
 	total = 40u + bitmap + (size_t)b * 8u + (size_t)b * 64u;
 	if (len != total)
-		return -1;
+		return LIFOX_ERR_FORMAT;
 	*blocks = b;
 	*nonce = p + 16;
 	*dom = p + 40;
@@ -402,31 +522,39 @@ int lifox_hetero_encode(const uint8_t key[32], const uint8_t nonce[24],
 			const uint8_t *pt, size_t ptlen, uint32_t flags,
 			uint8_t *payload, size_t cap, size_t *outlen)
 {
-	uint32_t blocks = (uint32_t)((ptlen + 63u) / 64u);
-	uint8_t n12[12], seed[32], ks[64];
+	uint32_t blocks;
+	uint8_t subkey[32], n12[12], seed[32], ks[64];
 	lifox_tiler tiler;
 	size_t need;
 	unsigned i, j;
 
-	if (!key || !nonce || (!pt && ptlen) || !payload || !outlen)
-		return -1;
+	if (!outlen)
+		return LIFOX_ERR_ARG;
+	*outlen = 0;
+	if (!key || !nonce || (!pt && ptlen) || !payload)
+		return LIFOX_ERR_ARG;
+	if (ptlen > (size_t)LIFOX_HETERO_MAX_BLOCKS * 64u)
+		return LIFOX_ERR_LIMIT;
+	if ((flags & ~(LIFOX_HETERO_ADD_ALL | LIFOX_HETERO_XOR_ALL)) ||
+	    ((flags & LIFOX_HETERO_ADD_ALL) && (flags & LIFOX_HETERO_XOR_ALL)))
+		return LIFOX_ERR_ARG;
+	blocks = (uint32_t)(ptlen / 64u + (ptlen % 64u != 0));
 	if (!blocks)
 		blocks = 1;
 	need = lifox_hetero_payload_size(blocks);
-	if (!need || need > cap)
-		return -1;
+	if (need > cap)
+		return LIFOX_ERR_SPACE;
 
 	s_zero(payload, need);
 	s_put32(payload, LFX_HETERO_MAGIC);
 	payload[4] = 1;
-	payload[5] = (uint8_t)(flags & 0xffu);
-	payload[6] = (uint8_t)(blocks & 0xffu);
+	payload[5] = (uint8_t)flags;
+	payload[6] = (uint8_t)blocks;
 	payload[7] = (uint8_t)(blocks >> 8);
 	s_put32(payload + 8, (uint32_t)ptlen);
 	s_put32(payload + 12, 1);
 	s_copy(payload + 16, nonce, 24);
-
-	nonce12(nonce, n12);
+	xchacha_params(key, nonce, subkey, n12);
 	lifox_sha256(nonce, 24, seed);
 	lifox_tiler_init(&tiler, seed);
 
@@ -434,9 +562,9 @@ int lifox_hetero_encode(const uint8_t key[32], const uint8_t nonce[24],
 		uint32_t add = (flags & LIFOX_HETERO_ADD_ALL) ? 1u :
 			       (flags & LIFOX_HETERO_XOR_ALL) ? 0u :
 			       lifox_tiler_bit(&tiler, i);
-		const uint8_t *in = pt + (size_t)i * 64u;
 		size_t have = ptlen > (size_t)i * 64u ?
 			      ptlen - (size_t)i * 64u : 0;
+		const uint8_t *in = have ? pt + (size_t)i * 64u : NULL;
 		uint8_t plain[64];
 		uint8_t *rp = payload + 40u + (size_t)((blocks + 7u) / 8u) +
 			      (size_t)i * 8u;
@@ -446,13 +574,19 @@ int lifox_hetero_encode(const uint8_t key[32], const uint8_t nonce[24],
 		if (have > 64)
 			have = 64;
 		s_zero(plain, sizeof(plain));
-		s_copy(plain, in, have);
-		hetero_keystream(key, n12, i, ks);
-
+		if (have)
+			s_copy(plain, in, have);
+		hetero_keystream(subkey, n12, i, ks);
 		if (add) {
 			payload[40u + (i >> 3)] |= (uint8_t)(1u << (i & 7u));
-			if (lifox_rng_bytes(rp, 8))
-				return -1;
+			if (lifox_rng_bytes(rp, 8)) {
+				lifox_secure_zero(payload, need);
+				lifox_secure_zero(plain, sizeof(plain));
+				lifox_secure_zero(ks, sizeof(ks));
+				lifox_secure_zero(subkey, sizeof(subkey));
+				lifox_secure_zero(seed, sizeof(seed));
+				return LIFOX_ERR_RNG;
+			}
 			for (j = 0; j < 8; j++) {
 				uint64_t m = s_le64(plain + j * 8);
 				uint64_t k = s_le64(ks + j * 8);
@@ -461,15 +595,18 @@ int lifox_hetero_encode(const uint8_t key[32], const uint8_t nonce[24],
 				s_put64(cp + j * 8, m + k + rr);
 			}
 		} else {
-			s_put64(rp, 1);	/* XOR key layers */
+			s_put64(rp, 1);
 			for (j = 0; j < 64; j++)
 				cp[j] = plain[j] ^ ks[j];
 		}
+		lifox_secure_zero(plain, sizeof(plain));
 	}
+	lifox_secure_zero(subkey, sizeof(subkey));
+	lifox_secure_zero(n12, sizeof(n12));
 	lifox_secure_zero(seed, sizeof(seed));
 	lifox_secure_zero(ks, sizeof(ks));
 	*outlen = need;
-	return 0;
+	return LIFOX_OK;
 }
 
 int lifox_hetero_decode(const uint8_t key[32], const uint8_t *payload,
@@ -477,16 +614,24 @@ int lifox_hetero_decode(const uint8_t key[32], const uint8_t *payload,
 {
 	uint32_t blocks, orig_len, mask_count, i, j;
 	const uint8_t *nonce, *dom, *r, *ct;
-	uint8_t n12[12], seed[32], ks[64];
+	uint8_t subkey[32], n12[12], seed[32], ks[64];
 	lifox_tiler tiler;
+	int rc;
 
-	if (hetero_parse(payload, len, &blocks, &orig_len, &mask_count,
-			 &nonce, &dom, &r, &ct))
-		return -1;
+	if (!ptlen)
+		return LIFOX_ERR_ARG;
+	*ptlen = 0;
+	if (!key)
+		return LIFOX_ERR_ARG;
+	rc = hetero_parse(payload, len, &blocks, &orig_len, &mask_count,
+			  &nonce, &dom, &r, &ct);
+	if (rc)
+		return rc;
 	if (orig_len > cap)
-		return -1;
-
-	nonce12(nonce, n12);
+		return LIFOX_ERR_SPACE;
+	if (!pt && orig_len)
+		return LIFOX_ERR_ARG;
+	xchacha_params(key, nonce, subkey, n12);
 	lifox_sha256(nonce, 24, seed);
 	lifox_tiler_init(&tiler, seed);
 
@@ -496,7 +641,7 @@ int lifox_hetero_decode(const uint8_t key[32], const uint8_t *payload,
 		const uint8_t *cp = ct + (size_t)i * 64u;
 		uint8_t out[64];
 
-		hetero_keystream(key, n12, i, ks);
+		hetero_keystream(subkey, n12, i, ks);
 		if (add) {
 			for (j = 0; j < 8; j++) {
 				uint64_t c = s_le64(cp + j * 8);
@@ -506,7 +651,6 @@ int lifox_hetero_decode(const uint8_t key[32], const uint8_t *payload,
 				s_put64(out + j * 8, c - (uint64_t)mask_count * k - rr);
 			}
 		} else {
-			/* r holds the XOR key-layer count; odd means still keyed */
 			if (s_le64(rp) & 1u) {
 				for (j = 0; j < 64; j++)
 					out[j] = cp[j] ^ ks[j];
@@ -521,11 +665,13 @@ int lifox_hetero_decode(const uint8_t key[32], const uint8_t *payload,
 				have = 64;
 			s_copy(pt + (size_t)i * 64u, out, have);
 		}
+		lifox_secure_zero(out, sizeof(out));
 	}
+	lifox_secure_zero(subkey, sizeof(subkey));
 	lifox_secure_zero(seed, sizeof(seed));
 	lifox_secure_zero(ks, sizeof(ks));
 	*ptlen = orig_len;
-	return 0;
+	return LIFOX_OK;
 }
 
 int lifox_hetero_eval_add(const uint8_t *a, size_t alen,
@@ -535,25 +681,37 @@ int lifox_hetero_eval_add(const uint8_t *a, size_t alen,
 	uint32_t ba, bb, oa, ob, ma, mb, i, j;
 	const uint8_t *na, *da, *ra, *ca;
 	const uint8_t *nb, *db, *rb, *cb;
+	uint8_t *tmp;
+	int rc;
 
-	if (hetero_parse(a, alen, &ba, &oa, &ma, &na, &da, &ra, &ca))
-		return -1;
-	if (hetero_parse(b, blen, &bb, &ob, &mb, &nb, &db, &rb, &cb))
-		return -1;
-	if (ba != bb || oa != ob || alen != blen)
-		return -1;
-	if (lifox_consttime_compare(na, nb, 24) ||
+	if (!outlen)
+		return LIFOX_ERR_ARG;
+	*outlen = 0;
+	rc = hetero_parse(a, alen, &ba, &oa, &ma, &na, &da, &ra, &ca);
+	if (rc)
+		return rc;
+	rc = hetero_parse(b, blen, &bb, &ob, &mb, &nb, &db, &rb, &cb);
+	if (rc)
+		return rc;
+	if (ba != bb || oa != ob || alen != blen ||
+	    lifox_consttime_compare(na, nb, 24) ||
 	    lifox_consttime_compare(da, db, (ba + 7) / 8))
-		return -1;
+		return LIFOX_ERR_ARG;
+	if (!out)
+		return LIFOX_ERR_ARG;
 	if (alen > cap)
-		return -1;
-
-	s_copy(out, a, alen);
-	s_put32(out + 12, ma + mb);
+		return LIFOX_ERR_SPACE;
+	if (ma > LFX_U32_MAX - mb)
+		return LIFOX_ERR_LIMIT;
+	tmp = (uint8_t *)lifox_alloc(alen);
+	if (!tmp)
+		return LIFOX_ERR_NOMEM;
+	s_copy(tmp, a, alen);
+	s_put32(tmp + 12, ma + mb);
 	{
 		size_t bitmap = (ba + 7u) / 8u;
-		uint8_t *ro = out + 40u + bitmap;
-		uint8_t *co = out + 40u + bitmap + (size_t)ba * 8u;
+		uint8_t *ro = tmp + 40u + bitmap;
+		uint8_t *co = tmp + 40u + bitmap + (size_t)ba * 8u;
 
 		for (i = 0; i < ba; i++) {
 			uint32_t add = (da[i >> 3] >> (i & 7u)) & 1u;
@@ -563,22 +721,23 @@ int lifox_hetero_eval_add(const uint8_t *a, size_t alen,
 			uint8_t *ro_i = ro + (size_t)i * 8u;
 			uint8_t *co_i = co + (size_t)i * 64u;
 
+			s_put64(ro_i, s_le64(ro_i) + s_le64(rb_i));
 			if (add) {
-				/* r is one word per block; ct is eight words */
-				s_put64(ro_i, s_le64(ro_i) + s_le64(rb_i));
 				for (j = 0; j < 8; j++)
 					s_put64(co_i + j * 8,
 						s_le64(ca_i + j * 8) +
 						s_le64(cb_i + j * 8));
 			} else {
-				s_put64(ro_i, s_le64(ro_i) + s_le64(rb_i));
 				for (j = 0; j < 64; j++)
 					co_i[j] = ca_i[j] ^ cb_i[j];
 			}
 		}
 	}
+	s_copy(out, tmp, alen);
+	lifox_secure_zero(tmp, alen);
+	lifox_free(tmp);
 	*outlen = alen;
-	return 0;
+	return LIFOX_OK;
 }
 
 int lifox_hetero_eval_scale(const uint8_t *a, size_t alen, uint64_t scalar,
@@ -586,35 +745,51 @@ int lifox_hetero_eval_scale(const uint8_t *a, size_t alen, uint64_t scalar,
 {
 	uint32_t ba, oa, ma, i, j;
 	const uint8_t *na, *da, *ra, *ca;
+	uint8_t *tmp;
+	int rc;
 
-	if (hetero_parse(a, alen, &ba, &oa, &ma, &na, &da, &ra, &ca))
-		return -1;
+	if (!outlen)
+		return LIFOX_ERR_ARG;
+	*outlen = 0;
+	rc = hetero_parse(a, alen, &ba, &oa, &ma, &na, &da, &ra, &ca);
+	if (rc)
+		return rc;
+	if (!out || !scalar)
+		return LIFOX_ERR_ARG;
 	if (alen > cap)
-		return -1;
-	s_copy(out, a, alen);
-	s_put32(out + 12, (uint32_t)(ma * scalar));
+		return LIFOX_ERR_SPACE;
+	if (scalar > LFX_U32_MAX || (uint64_t)ma * scalar > LFX_U32_MAX)
+		return LIFOX_ERR_LIMIT;
+	if (scalar != 1) {
+		for (i = 0; i < ba; i++)
+			if (!((da[i >> 3] >> (i & 7u)) & 1u))
+				return LIFOX_ERR_ARG;
+	}
+	tmp = (uint8_t *)lifox_alloc(alen);
+	if (!tmp)
+		return LIFOX_ERR_NOMEM;
+	s_copy(tmp, a, alen);
+	s_put32(tmp + 12, (uint32_t)((uint64_t)ma * scalar));
 	{
 		size_t bitmap = (ba + 7u) / 8u;
-		uint8_t *ro = out + 40u + bitmap;
-		uint8_t *co = out + 40u + bitmap + (size_t)ba * 8u;
+		uint8_t *ro = tmp + 40u + bitmap;
+		uint8_t *co = tmp + 40u + bitmap + (size_t)ba * 8u;
 
 		for (i = 0; i < ba; i++) {
-			uint32_t add = (da[i >> 3] >> (i & 7u)) & 1u;
 			uint8_t *ro_i = ro + (size_t)i * 8u;
 			uint8_t *co_i = co + (size_t)i * 64u;
 
-			if (!add) {
-				if (scalar != 1)
-					return -1;
-				continue;
-			}
 			s_put64(ro_i, s_le64(ro_i) * scalar);
 			for (j = 0; j < 8; j++)
-				s_put64(co_i + j * 8, s_le64(co_i + j * 8) * scalar);
+				s_put64(co_i + j * 8,
+					s_le64(co_i + j * 8) * scalar);
 		}
 	}
+	s_copy(out, tmp, alen);
+	lifox_secure_zero(tmp, alen);
+	lifox_free(tmp);
 	*outlen = alen;
-	return 0;
+	return LIFOX_OK;
 }
 int lifox_hetero_seal(const uint8_t key[32], const uint8_t nonce[24],
 		      const uint8_t *ad, size_t adlen,
@@ -622,17 +797,26 @@ int lifox_hetero_seal(const uint8_t key[32], const uint8_t nonce[24],
 		      uint8_t *out, size_t cap, size_t *outlen)
 {
 	uint8_t n2[24];
+	size_t need;
+	int rc;
 
-	if (!out || !outlen || plen + 16 > cap)
-		return -1;
+	if (!outlen)
+		return LIFOX_ERR_ARG;
+	*outlen = 0;
+	if (!key || !nonce || (!payload && plen) || !out)
+		return LIFOX_ERR_ARG;
+	if (lfx_size_add(plen, LIFOX_TAG_SIZE, &need))
+		return LIFOX_ERR_LIMIT;
+	if (need > cap)
+		return LIFOX_ERR_SPACE;
 	s_copy(n2, nonce, 24);
 	n2[0] ^= 0x5a;
 	n2[1] ^= 0xa5;
-	if (lifox_aead_encrypt(key, n2, ad, adlen, payload, plen, out,
-			       out + plen))
-		return -1;
-	*outlen = plen + 16;
-	return 0;
+	rc = lifox_aead_encrypt(key, n2, ad, adlen, payload, plen, out,
+				out + plen);
+	if (!rc)
+		*outlen = need;
+	return rc;
 }
 
 int lifox_hetero_open(const uint8_t key[32], const uint8_t nonce[24],
@@ -641,17 +825,27 @@ int lifox_hetero_open(const uint8_t key[32], const uint8_t nonce[24],
 		      uint8_t *payload, size_t cap, size_t *plen)
 {
 	uint8_t n2[24];
+	size_t body;
+	int rc;
 
-	if (!in || inlen < 16 || inlen - 16 > cap)
-		return -1;
+	if (!plen)
+		return LIFOX_ERR_ARG;
+	*plen = 0;
+	if (!key || !nonce || !in || inlen < LIFOX_TAG_SIZE)
+		return LIFOX_ERR_ARG;
+	body = inlen - LIFOX_TAG_SIZE;
+	if (body > cap)
+		return LIFOX_ERR_SPACE;
+	if (!payload && body)
+		return LIFOX_ERR_ARG;
 	s_copy(n2, nonce, 24);
 	n2[0] ^= 0x5a;
 	n2[1] ^= 0xa5;
-	if (lifox_aead_decrypt(key, n2, ad, adlen, in, inlen - 16,
-			       in + inlen - 16, payload))
-		return -2;
-	*plen = inlen - 16;
-	return 0;
+	rc = lifox_aead_decrypt(key, n2, ad, adlen, in, body, in + body,
+				payload);
+	if (!rc)
+		*plen = body;
+	return rc;
 }
 
 int lifox_hetero_encrypt(const uint8_t key[32], const uint8_t nonce[24],
@@ -659,21 +853,25 @@ int lifox_hetero_encrypt(const uint8_t key[32], const uint8_t nonce[24],
 			 const uint8_t *pt, size_t ptlen,
 			 uint8_t *out, size_t cap, size_t *outlen)
 {
-	uint32_t blocks = (uint32_t)((ptlen + 63u) / 64u);
-	size_t need, plen;
+	uint8_t *payload;
+	size_t need, plen = 0;
+	int rc;
 
-	if (!blocks)
-		blocks = 1;
-	need = lifox_hetero_payload_size(blocks);
-	if (!need || need + 16 > cap)
-		return -1;
-	if (lifox_hetero_encode(key, nonce, pt, ptlen, 0, out + 16,
-				cap - 16, &plen))
-		return -1;
-	if (lifox_hetero_seal(key, nonce, ad, adlen, out + 16, plen, out,
-			      cap, outlen))
-		return -1;
-	return 0;
+	if (ptlen > (size_t)LIFOX_HETERO_MAX_BLOCKS * 64u)
+		return LIFOX_ERR_LIMIT;
+	need = lifox_hetero_payload_size((uint32_t)(ptlen / 64u +
+			(ptlen % 64u != 0) + (ptlen == 0)));
+	payload = (uint8_t *)lifox_alloc(need);
+	if (!payload)
+		return LIFOX_ERR_NOMEM;
+	rc = lifox_hetero_encode(key, nonce, pt, ptlen, 0, payload, need,
+				 &plen);
+	if (!rc)
+		rc = lifox_hetero_seal(key, nonce, ad, adlen, payload, plen,
+				       out, cap, outlen);
+	lifox_secure_zero(payload, need);
+	lifox_free(payload);
+	return rc;
 }
 
 int lifox_hetero_decrypt(const uint8_t key[32], const uint8_t nonce[24],
@@ -682,24 +880,203 @@ int lifox_hetero_decrypt(const uint8_t key[32], const uint8_t nonce[24],
 			 uint8_t *pt, size_t cap, size_t *ptlen)
 {
 	uint8_t *payload;
-	size_t plen = 0;
-	int ret;
+	size_t plen = 0, alloc_len;
+	int rc;
 
-	if (!in || inlen < 16 || inlen - 16 > lifox_hetero_payload_size(LIFOX_HETERO_MAX_BLOCKS))
-		return -1;
-	payload = (uint8_t *)lifox_alloc(inlen - 16);
+	if (!in || inlen < LIFOX_TAG_SIZE)
+		return LIFOX_ERR_ARG;
+	alloc_len = inlen - LIFOX_TAG_SIZE;
+	if (alloc_len > lifox_hetero_payload_size(LIFOX_HETERO_MAX_BLOCKS))
+		return LIFOX_ERR_LIMIT;
+	payload = (uint8_t *)lifox_alloc(alloc_len ? alloc_len : 1);
 	if (!payload)
-		return -1;
-	ret = lifox_hetero_open(key, nonce, ad, adlen, in, inlen, payload,
-				inlen - 16, &plen);
-	if (!ret)
-		ret = lifox_hetero_decode(key, payload, plen, pt, cap, ptlen);
-	lifox_secure_zero(payload, inlen - 16);
+		return LIFOX_ERR_NOMEM;
+	rc = lifox_hetero_open(key, nonce, ad, adlen, in, inlen, payload,
+			       alloc_len, &plen);
+	if (!rc)
+		rc = lifox_hetero_decode(key, payload, plen, pt, cap, ptlen);
+	lifox_secure_zero(payload, alloc_len);
 	lifox_free(payload);
-	return ret;
+	return rc;
 }
 
-/* ---------------- Generic envelope ---------------- */
+/* ---------------- Generic envelope v2 ---------------- */
+static int lfx_size_add(size_t a, size_t b, size_t *out)
+{
+	if (a > (size_t)-1 - b)
+		return LIFOX_ERR_LIMIT;
+	*out = a + b;
+	return LIFOX_OK;
+}
+
+static void generic_header(uint8_t *h, uint8_t alg, int with_fp,
+			   const uint8_t nonce[24], uint64_t body_len,
+			   const uint8_t fingerprint[8])
+{
+	s_zero(h, LIFOX_GENERIC_HEADER);
+	s_put32(h, LFX_GENERIC_MAGIC);
+	h[4] = 2;
+	h[5] = alg;
+	h[6] = with_fp ? LIFOX_FLAG_FINGERPRINT : 0;
+	s_put64(h + 8, body_len);
+	s_copy(h + 16, nonce, 24);
+	if (with_fp)
+		s_copy(h + 40, fingerprint, 8);
+}
+
+static int generic_ads(const uint8_t *ad, size_t adlen,
+		       const uint8_t *extra, size_t extralen,
+		       const uint8_t header[LIFOX_GENERIC_HEADER],
+		       lfx_segment segs[4])
+{
+	static const uint8_t domain[5] = { 'L','F','X','G','2' };
+
+	if ((!ad && adlen) || (!extra && extralen))
+		return LIFOX_ERR_ARG;
+	segs[0].data = ad; segs[0].len = adlen;
+	segs[1].data = extra; segs[1].len = extralen;
+	segs[2].data = domain; segs[2].len = sizeof(domain);
+	segs[3].data = header; segs[3].len = LIFOX_GENERIC_HEADER;
+	return LIFOX_OK;
+}
+
+static int generic_encrypt_ex(uint8_t alg, const uint8_t key[32],
+			      const uint8_t nonce[24],
+			      const uint8_t *ad, size_t adlen,
+			      const uint8_t *extra, size_t extralen,
+			      const uint8_t *pt, size_t ptlen,
+			      uint8_t *out, size_t cap, size_t *outlen,
+			      const uint8_t *fingerprint)
+{
+	lfx_segment segs[4];
+	uint8_t *raw = NULL;
+	size_t rawlen = 0, raw_alloc = 0, body, total;
+	uint64_t body64;
+	int with_fp = fingerprint != NULL;
+	int rc;
+
+	if (!outlen)
+		return LIFOX_ERR_ARG;
+	*outlen = 0;
+	if (!key || !nonce || (!pt && ptlen) || !out ||
+	    (alg != LIFOX_ALG_AEAD && alg != LIFOX_ALG_HETERO))
+		return LIFOX_ERR_ARG;
+	if (alg == LIFOX_ALG_AEAD) {
+		rawlen = ptlen;
+	} else {
+		uint32_t blocks;
+
+		if (ptlen > (size_t)LIFOX_HETERO_MAX_BLOCKS * 64u)
+			return LIFOX_ERR_LIMIT;
+		blocks = (uint32_t)(ptlen / 64u + (ptlen % 64u != 0));
+		if (!blocks)
+			blocks = 1;
+		rawlen = lifox_hetero_payload_size(blocks);
+		raw_alloc = rawlen;
+		raw = (uint8_t *)lifox_alloc(rawlen);
+		if (!raw)
+			return LIFOX_ERR_NOMEM;
+		rc = lifox_hetero_encode(key, nonce, pt, ptlen, 0, raw,
+					 rawlen, &rawlen);
+		if (rc)
+			goto out;
+	}
+	rc = lfx_size_add(rawlen, LIFOX_TAG_SIZE, &body);
+	if (!rc)
+		rc = lfx_size_add(LIFOX_GENERIC_HEADER, body, &total);
+	if (rc)
+		goto out;
+	if (total > cap) {
+		rc = LIFOX_ERR_SPACE;
+		goto out;
+	}
+	body64 = (uint64_t)body;
+	generic_header(out, alg, with_fp, nonce, body64, fingerprint);
+	rc = generic_ads(ad, adlen, extra, extralen, out, segs);
+	if (rc)
+		goto out;
+	rc = aead_crypt(key, nonce, segs, 4,
+			alg == LIFOX_ALG_AEAD ? pt : raw, rawlen,
+			out + LIFOX_GENERIC_HEADER,
+			out + LIFOX_GENERIC_HEADER + rawlen, NULL, 0);
+	if (!rc)
+		*outlen = total;
+out:
+	if (raw) {
+		lifox_secure_zero(raw, raw_alloc);
+		lifox_free(raw);
+	}
+	return rc;
+}
+
+static int generic_decrypt_ex(const uint8_t key[32],
+			      const uint8_t *ad, size_t adlen,
+			      const uint8_t *extra, size_t extralen,
+			      const uint8_t *in, size_t inlen,
+			      uint8_t *pt, size_t cap, size_t *ptlen,
+			      uint8_t *fingerprint, uint8_t *alg_out)
+{
+	lfx_segment segs[4];
+	uint8_t alg, flags, *raw = NULL;
+	uint64_t body64;
+	size_t body, rawlen, total;
+	int rc;
+
+	if (!ptlen)
+		return LIFOX_ERR_ARG;
+	*ptlen = 0;
+	if (!key || !in || inlen < LIFOX_GENERIC_HEADER + LIFOX_TAG_SIZE)
+		return LIFOX_ERR_ARG;
+	if (s_le32(in) != LFX_GENERIC_MAGIC || in[4] != 2 || in[7] != 0)
+		return LIFOX_ERR_FORMAT;
+	alg = in[5]; flags = in[6];
+	if ((alg != LIFOX_ALG_AEAD && alg != LIFOX_ALG_HETERO) ||
+	    (flags & ~LIFOX_FLAG_FINGERPRINT))
+		return LIFOX_ERR_FORMAT;
+	if (!(flags & LIFOX_FLAG_FINGERPRINT)) {
+		uint8_t zero[8] = { 0 };
+		if (lifox_consttime_compare(in + 40, zero, 8))
+			return LIFOX_ERR_FORMAT;
+	}
+	if (fingerprint && !(flags & LIFOX_FLAG_FINGERPRINT))
+		return LIFOX_ERR_FORMAT;
+	body64 = s_le64(in + 8);
+	if (body64 < LIFOX_TAG_SIZE || body64 > (uint64_t)((size_t)-1))
+		return LIFOX_ERR_LIMIT;
+	body = (size_t)body64;
+	if (lfx_size_add(LIFOX_GENERIC_HEADER, body, &total) || total != inlen)
+		return LIFOX_ERR_FORMAT;
+	rawlen = body - LIFOX_TAG_SIZE;
+	if (alg == LIFOX_ALG_AEAD && rawlen > cap)
+		return LIFOX_ERR_SPACE;
+	if (alg == LIFOX_ALG_HETERO) {
+		if (!rawlen || rawlen > lifox_hetero_payload_size(LIFOX_HETERO_MAX_BLOCKS))
+			return LIFOX_ERR_LIMIT;
+		raw = (uint8_t *)lifox_alloc(rawlen);
+		if (!raw)
+			return LIFOX_ERR_NOMEM;
+	}
+	rc = generic_ads(ad, adlen, extra, extralen, in, segs);
+	if (!rc)
+		rc = aead_crypt(key, in + 16, segs, 4,
+				in + LIFOX_GENERIC_HEADER, rawlen,
+				alg == LIFOX_ALG_AEAD ? pt : raw, NULL,
+				in + LIFOX_GENERIC_HEADER + rawlen, 1);
+	if (!rc && alg == LIFOX_ALG_HETERO)
+		rc = lifox_hetero_decode(key, raw, rawlen, pt, cap, ptlen);
+	if (!rc && alg == LIFOX_ALG_AEAD)
+		*ptlen = rawlen;
+	if (!rc && fingerprint)
+		s_copy(fingerprint, in + 40, 8);
+	if (!rc && alg_out)
+		*alg_out = alg;
+	if (raw) {
+		lifox_secure_zero(raw, rawlen);
+		lifox_free(raw);
+	}
+	return rc;
+}
+
 int lifox_generic_encrypt(uint8_t alg, const uint8_t key[32],
 			  const uint8_t nonce[24],
 			  const uint8_t *ad, size_t adlen,
@@ -707,46 +1084,8 @@ int lifox_generic_encrypt(uint8_t alg, const uint8_t key[32],
 			  uint8_t *out, size_t cap, size_t *outlen,
 			  const uint8_t *fingerprint)
 {
-	size_t body = 0;
-	uint8_t flags = 0;
-
-	if (!out || !outlen || cap < LIFOX_GENERIC_HEADER)
-		return -1;
-	if (fingerprint)
-		flags |= LIFOX_FLAG_FINGERPRINT;
-
-	s_zero(out, LIFOX_GENERIC_HEADER);
-	s_put32(out, LFX_GENERIC_MAGIC);
-	out[4] = 1;
-	out[5] = alg;
-	out[6] = flags;
-	out[7] = 0;
-	s_copy(out + 8, nonce, 24);
-	if (fingerprint)
-		s_copy(out + 48, fingerprint, 8);
-
-	if (alg == LIFOX_ALG_AEAD) {
-		if (cap - LIFOX_GENERIC_HEADER < ptlen)
-			return -1;
-		if (lifox_aead_encrypt(key, nonce, ad, adlen, pt, ptlen,
-				       out + LIFOX_GENERIC_HEADER,
-				       out + 32))
-			return -1;
-		body = ptlen;
-	} else if (alg == LIFOX_ALG_HETERO) {
-		size_t hl = 0;
-
-		if (lifox_hetero_encrypt(key, nonce, ad, adlen, pt, ptlen,
-					 out + LIFOX_GENERIC_HEADER,
-					 cap - LIFOX_GENERIC_HEADER, &hl))
-			return -1;
-		s_copy(out + 32, out + LIFOX_GENERIC_HEADER + hl - 16, 16);
-		body = hl;
-	} else {
-		return -1;
-	}
-	*outlen = LIFOX_GENERIC_HEADER + body;
-	return 0;
+	return generic_encrypt_ex(alg, key, nonce, ad, adlen, NULL, 0,
+				  pt, ptlen, out, cap, outlen, fingerprint);
 }
 
 int lifox_generic_decrypt(const uint8_t key[32],
@@ -755,61 +1094,50 @@ int lifox_generic_decrypt(const uint8_t key[32],
 			  uint8_t *pt, size_t cap, size_t *ptlen,
 			  uint8_t *fingerprint)
 {
-	uint8_t alg, flags;
-
-	if (!in || inlen < LIFOX_GENERIC_HEADER || !pt || !ptlen)
-		return -1;
-	if (s_le32(in) != LFX_GENERIC_MAGIC || in[4] != 1)
-		return -1;
-	alg = in[5];
-	flags = in[6];
-	if (fingerprint) {
-		if (!(flags & LIFOX_FLAG_FINGERPRINT))
-			return -3;
-		s_copy(fingerprint, in + 48, 8);
-	}
-	if (alg == LIFOX_ALG_AEAD) {
-		int rc;
-
-		if (inlen - LIFOX_GENERIC_HEADER > cap)
-			return -1;
-		rc = lifox_aead_decrypt(key, in + 8, ad, adlen,
-					in + LIFOX_GENERIC_HEADER,
-					inlen - LIFOX_GENERIC_HEADER,
-					in + 32, pt);
-		if (rc)
-			return rc;
-		*ptlen = inlen - LIFOX_GENERIC_HEADER;
-		return 0;
-	}
-	if (alg == LIFOX_ALG_HETERO)
-		return lifox_hetero_decrypt(key, in + 8, ad, adlen,
-					    in + LIFOX_GENERIC_HEADER,
-					    inlen - LIFOX_GENERIC_HEADER,
-					    pt, cap, ptlen);
-	return -1;
+	return generic_decrypt_ex(key, ad, adlen, NULL, 0, in, inlen,
+				  pt, cap, ptlen, fingerprint, NULL);
 }
 
-/* ---------------- WOTS+ + Merkle signature ---------------- */
+/* ---------------- Stateful Merkle/Winternitz signature prototype ---------------- */
 #define LFX_WOTS_CHAINS 66
 #define LFX_WOTS_STEPS 15
 #define LFX_WOTS_PK (LFX_WOTS_CHAINS * 32)
+#define LFX_SIG_BASE (8u + 64u + LFX_WOTS_PK)
+
+static void sig_hash_parts(uint8_t domain, const uint8_t *a, size_t alen,
+			   const uint8_t *b, size_t blen, uint8_t out[32])
+{
+	lifox_sha256_ctx h;
+
+	lifox_sha256_init(&h);
+	lifox_sha256_update(&h, &domain, 1);
+	if (alen)
+		lifox_sha256_update(&h, a, alen);
+	if (blen)
+		lifox_sha256_update(&h, b, blen);
+	lifox_sha256_final(&h, out);
+}
+
+static void wots_step(uint8_t v[32], uint8_t chain, uint8_t step)
+{
+	uint8_t meta[2] = { chain, step };
+
+	sig_hash_parts(0x12, v, 32, meta, sizeof(meta), v);
+}
 
 static void wots_leaf_pk(const uint8_t seed[32], uint8_t pk[LFX_WOTS_PK])
 {
-	uint8_t in[33], v[32];
+	uint8_t in[32], chain;
 	unsigned i, j;
 
-	s_copy(in, seed, 32);
 	for (i = 0; i < LFX_WOTS_CHAINS; i++) {
-		in[32] = (uint8_t)i;
-		lifox_sha256(in, sizeof(in), v);
+		chain = (uint8_t)i;
+		sig_hash_parts(0x11, seed, 32, &chain, 1, in);
 		for (j = 0; j < LFX_WOTS_STEPS; j++)
-			lifox_sha256(v, 32, v);
-		s_copy(pk + i * 32, v, 32);
+			wots_step(in, chain, (uint8_t)j);
+		s_copy(pk + i * 32, in, 32);
 	}
 	lifox_secure_zero(in, sizeof(in));
-	lifox_secure_zero(v, sizeof(v));
 }
 
 static unsigned wots_nibble(const uint8_t msg[32], unsigned i, unsigned csum)
@@ -833,19 +1161,17 @@ static unsigned wots_checksum(const uint8_t msg[32])
 static void wots_leaf_sign(const uint8_t seed[32], const uint8_t msg[32],
 			   uint8_t sig[LFX_WOTS_PK])
 {
-	uint8_t in[33], v[32];
+	uint8_t v[32], chain;
 	unsigned i, j, nib, csum = wots_checksum(msg);
 
-	s_copy(in, seed, 32);
 	for (i = 0; i < LFX_WOTS_CHAINS; i++) {
+		chain = (uint8_t)i;
 		nib = wots_nibble(msg, i, csum);
-		in[32] = (uint8_t)i;
-		lifox_sha256(in, sizeof(in), v);
+		sig_hash_parts(0x11, seed, 32, &chain, 1, v);
 		for (j = 0; j < nib; j++)
-			lifox_sha256(v, 32, v);
+			wots_step(v, chain, (uint8_t)j);
 		s_copy(sig + i * 32, v, 32);
 	}
-	lifox_secure_zero(in, sizeof(in));
 	lifox_secure_zero(v, sizeof(v));
 }
 
@@ -858,180 +1184,215 @@ static void wots_leaf_recover(const uint8_t msg[32],
 	for (i = 0; i < LFX_WOTS_CHAINS; i++) {
 		nib = wots_nibble(msg, i, csum);
 		s_copy(pk + i * 32, sig + i * 32, 32);
-		for (j = 0; j < LFX_WOTS_STEPS - nib; j++)
-			lifox_sha256(pk + i * 32, 32, pk + i * 32);
+		for (j = nib; j < LFX_WOTS_STEPS; j++)
+			wots_step(pk + i * 32, (uint8_t)i, (uint8_t)j);
 	}
 }
 
 static void wots_leaf_hash(const uint8_t pk[LFX_WOTS_PK], uint8_t out[32])
 {
-	lifox_sha256(pk, LFX_WOTS_PK, out);
+	sig_hash_parts(0x13, pk, LFX_WOTS_PK, NULL, 0, out);
 }
 
-static void merkle_root(const uint8_t leaves[LIFOX_SIG_LEAVES][32],
+static void merkle_node(const uint8_t left[32], const uint8_t right[32],
+			uint8_t out[32])
+{
+	uint8_t cat[64];
+
+	s_copy(cat, left, 32);
+	s_copy(cat + 32, right, 32);
+	sig_hash_parts(0x14, cat, sizeof(cat), NULL, 0, out);
+	lifox_secure_zero(cat, sizeof(cat));
+}
+
+static void merkle_root(uint8_t leaves[LIFOX_SIG_LEAVES][32],
 			uint8_t root[32])
 {
-	uint8_t cat[64], n01[32], n23[32];
+	uint8_t n01[32], n23[32];
 
-	s_copy(cat, leaves[0], 32);
-	s_copy(cat + 32, leaves[1], 32);
-	lifox_sha256(cat, 64, n01);
-	s_copy(cat, leaves[2], 32);
-	s_copy(cat + 32, leaves[3], 32);
-	lifox_sha256(cat, 64, n23);
-	s_copy(cat, n01, 32);
-	s_copy(cat + 32, n23, 32);
-	lifox_sha256(cat, 64, root);
-	lifox_secure_zero(cat, sizeof(cat));
+	merkle_node(leaves[0], leaves[1], n01);
+	merkle_node(leaves[2], leaves[3], n23);
+	merkle_node(n01, n23, root);
+	lifox_secure_zero(n01, sizeof(n01));
+	lifox_secure_zero(n23, sizeof(n23));
+}
+
+static void sig_message_hash(const uint8_t pk[32], const uint8_t *msg,
+			     size_t msglen, uint8_t out[32])
+{
+	sig_hash_parts(0x15, pk, 32, msg, msglen, out);
+}
+
+static void sig_leaf_seed(const uint8_t sk[32], uint8_t leaf, uint8_t out[32])
+{
+	uint8_t meta[5] = { 0, 0, 0, 0, leaf };
+
+	sig_hash_parts(0x10, sk, 32, meta, sizeof(meta), out);
+}
+
+static int sig_leaves(const uint8_t sk[32],
+		      uint8_t leaves[LIFOX_SIG_LEAVES][32])
+{
+	uint8_t seed[32], *wots;
+	unsigned i;
+
+	wots = (uint8_t *)lifox_alloc(LFX_WOTS_PK);
+	if (!wots)
+		return LIFOX_ERR_NOMEM;
+	for (i = 0; i < LIFOX_SIG_LEAVES; i++) {
+		sig_leaf_seed(sk, (uint8_t)i, seed);
+		wots_leaf_pk(seed, wots);
+		wots_leaf_hash(wots, leaves[i]);
+	}
+	lifox_secure_zero(seed, sizeof(seed));
+	lifox_secure_zero(wots, LFX_WOTS_PK);
+	lifox_free(wots);
+	return LIFOX_OK;
 }
 
 size_t lifox_sig_size(int with_fingerprint)
 {
-	return 1u + 64u + (size_t)LFX_WOTS_CHAINS * 32u +
-	       (with_fingerprint ? 8u : 0u);
+	return LFX_SIG_BASE + (with_fingerprint ? 8u : 0u);
 }
 
-int lifox_sig_keypair(uint8_t pk[32], uint8_t sk[32])
+int lifox_signer_init(lifox_signer *s)
 {
-	uint8_t seed[32], leaves[LIFOX_SIG_LEAVES][32];
-	uint8_t cat[33], *wots;
-	unsigned i;
-	int ret = -1;
+	uint8_t leaves[LIFOX_SIG_LEAVES][32];
+	int rc;
 
-	if (!pk || !sk)
-		return -1;
-	wots = (uint8_t *)lifox_alloc(LFX_WOTS_PK);
-	if (!wots)
-		return -1;
-	if (lifox_rng_bytes(sk, 32))
+	if (!s)
+		return LIFOX_ERR_ARG;
+	lifox_secure_zero(s, sizeof(*s));
+	if (lifox_rng_bytes(s->sk, 32)) {
+		lifox_signer_clear(s);
+		return LIFOX_ERR_RNG;
+	}
+	rc = sig_leaves(s->sk, leaves);
+	if (!rc)
+		merkle_root(leaves, s->pk);
+	lifox_secure_zero(leaves, sizeof(leaves));
+	if (rc)
+		lifox_signer_clear(s);
+	return rc;
+}
+
+int lifox_signer_sign(lifox_signer *s, const uint8_t *msg, size_t msglen,
+		      uint8_t *sig, size_t cap, size_t *siglen, int with_fp)
+{
+	uint8_t leaves[LIFOX_SIG_LEAVES][32], seed[32], msg_hash[32];
+	uint8_t n23[32];
+	uint8_t *wots = NULL;
+	uint8_t leaf = 0;
+	size_t need;
+	int rc;
+
+	if (!siglen)
+		return LIFOX_ERR_ARG;
+	*siglen = 0;
+	if (!s || (!msg && msglen) || !sig)
+		return LIFOX_ERR_ARG;
+	if (s->used_mask == 0x0fu)
+		return LIFOX_ERR_STATE;
+	while (s->used_mask & (1u << leaf))
+		leaf++;
+	need = lifox_sig_size(with_fp);
+	if (cap < need)
+		return LIFOX_ERR_SPACE;
+	rc = sig_leaves(s->sk, leaves);
+	if (rc)
 		goto out;
-	for (i = 0; i < LIFOX_SIG_LEAVES; i++) {
-		s_copy(cat, sk, 32);
-		cat[32] = (uint8_t)i;
-		lifox_sha256(cat, 33, seed);
-		wots_leaf_pk(seed, wots);
-		wots_leaf_hash(wots, leaves[i]);
+	wots = (uint8_t *)lifox_alloc(LFX_WOTS_PK);
+	if (!wots) {
+		rc = LIFOX_ERR_NOMEM;
+		goto out;
 	}
-	merkle_root(leaves, pk);
-	ret = 0;
+	sig_message_hash(s->pk, msg, msglen, msg_hash);
+	s_put32(sig, 0x4c465832u);
+	sig[4] = 2;
+	sig[5] = leaf;
+	sig[6] = with_fp ? 1u : 0u;
+	sig[7] = 0;
+	s_copy(sig + 8, leaves[leaf ^ 1u], 32);
+	if (leaf < 2)
+		merkle_node(leaves[2], leaves[3], n23);
+	else
+		merkle_node(leaves[0], leaves[1], n23);
+	s_copy(sig + 40, n23, 32);
+	sig_leaf_seed(s->sk, leaf, seed);
+	wots_leaf_sign(seed, msg_hash, wots);
+	s_copy(sig + 72, wots, LFX_WOTS_PK);
+	if (with_fp) {
+		uint8_t fp[32];
+		lifox_sha256(s->pk, 32, fp);
+		s_copy(sig + LFX_SIG_BASE, fp, 8);
+		lifox_secure_zero(fp, sizeof(fp));
+	}
+	*siglen = need;
+	s->used_mask |= 1u << leaf;
+	rc = LIFOX_OK;
 out:
-	lifox_secure_zero(seed, sizeof(seed));
 	lifox_secure_zero(leaves, sizeof(leaves));
-	lifox_secure_zero(wots, LFX_WOTS_PK);
-	lifox_free(wots);
-	return ret;
+	lifox_secure_zero(seed, sizeof(seed));
+	lifox_secure_zero(msg_hash, sizeof(msg_hash));
+	lifox_secure_zero(n23, sizeof(n23));
+	if (wots) {
+		lifox_secure_zero(wots, LFX_WOTS_PK);
+		lifox_free(wots);
+	}
+	return rc;
 }
 
-int lifox_sig_sign(const uint8_t sk[32], uint8_t leaf_index,
-		   const uint8_t *msg, size_t msglen,
-		   uint8_t *sig, size_t cap, size_t *siglen, int with_fp)
+void lifox_signer_clear(lifox_signer *s)
 {
-	uint8_t leaves[LIFOX_SIG_LEAVES][32], seed[32], cat[64];
-	uint8_t msg_hash[32], *wots;
-	unsigned i;
-	int ret = -1;
-
-	if (!sk || !msg || !sig || !siglen || leaf_index >= LIFOX_SIG_LEAVES)
-		return -1;
-	if (cap < lifox_sig_size(with_fp))
-		return -1;
-	wots = (uint8_t *)lifox_alloc(LFX_WOTS_PK);
-	if (!wots)
-		return -1;
-	for (i = 0; i < LIFOX_SIG_LEAVES; i++) {
-		s_copy(cat, sk, 32);
-		cat[32] = (uint8_t)i;
-		lifox_sha256(cat, 33, seed);
-		wots_leaf_pk(seed, wots);
-		wots_leaf_hash(wots, leaves[i]);
-	}
-	lifox_sha256(msg, msglen, msg_hash);
-
-	sig[0] = leaf_index;
-	s_copy(sig + 1, leaves[leaf_index ^ 1u], 32);
-	if (leaf_index < 2) {
-		s_copy(cat, leaves[2], 32);
-		s_copy(cat + 32, leaves[3], 32);
-	} else {
-		s_copy(cat, leaves[0], 32);
-		s_copy(cat + 32, leaves[1], 32);
-	}
-	lifox_sha256(cat, 64, sig + 33);
-	s_copy(cat, sk, 32);
-	cat[32] = leaf_index;
-	lifox_sha256(cat, 33, seed);
-	wots_leaf_sign(seed, msg_hash, sig + 65);
-	if (with_fp) {
-		uint8_t root[32];
-
-		merkle_root(leaves, root);
-		lifox_sha256(root, 32, root);
-		s_copy(sig + 65 + LFX_WOTS_PK, root, 8);
-	}
-	*siglen = lifox_sig_size(with_fp);
-	ret = 0;
-	lifox_secure_zero(leaves, sizeof(leaves));
-	lifox_secure_zero(seed, sizeof(seed));
-	lifox_secure_zero(wots, LFX_WOTS_PK);
-	lifox_free(wots);
-	return ret;
+	if (s)
+		lifox_secure_zero(s, sizeof(*s));
 }
 
 int lifox_sig_verify(const uint8_t pk[32], const uint8_t *msg, size_t msglen,
 		     const uint8_t *sig, size_t siglen, int *with_fp)
 {
-	uint8_t msg_hash[32], leaf[32], node[32], root[32], cat[64];
+	uint8_t msg_hash[32], leaf[32], node[32], root[32], fp[32];
 	uint8_t *wots;
 	uint8_t index;
-	int ret = -1;
+	int has_fp, rc;
 
-	if (!pk || !msg || !sig || siglen < 65)
-		return -1;
-	index = sig[0];
-	if (index >= LIFOX_SIG_LEAVES)
-		return -1;
-	if (siglen != 65 + LFX_WOTS_PK && siglen != 73 + LFX_WOTS_PK)
-		return -1;
 	if (with_fp)
-		*with_fp = (siglen == 73 + LFX_WOTS_PK);
-
+		*with_fp = 0;
+	if (!pk || (!msg && msglen) || !sig || siglen < LFX_SIG_BASE)
+		return LIFOX_ERR_ARG;
+	if (s_le32(sig) != 0x4c465832u || sig[4] != 2 || sig[7] != 0 ||
+	    (sig[6] & ~1u))
+		return LIFOX_ERR_FORMAT;
+	index = sig[5];
+	has_fp = sig[6] & 1u;
+	if (index >= LIFOX_SIG_LEAVES || siglen != lifox_sig_size(has_fp))
+		return LIFOX_ERR_FORMAT;
 	wots = (uint8_t *)lifox_alloc(LFX_WOTS_PK);
 	if (!wots)
-		return -1;
-
-	lifox_sha256(msg, msglen, msg_hash);
-	wots_leaf_recover(msg_hash, sig + 65, wots);
+		return LIFOX_ERR_NOMEM;
+	sig_message_hash(pk, msg, msglen, msg_hash);
+	wots_leaf_recover(msg_hash, sig + 72, wots);
 	wots_leaf_hash(wots, leaf);
-
-	if ((index & 1u) == 0) {
-		s_copy(cat, leaf, 32);
-		s_copy(cat + 32, sig + 1, 32);
-	} else {
-		s_copy(cat, sig + 1, 32);
-		s_copy(cat + 32, leaf, 32);
-	}
-	lifox_sha256(cat, 64, node);
-
-	if (index < 2) {
-		s_copy(cat, node, 32);
-		s_copy(cat + 32, sig + 33, 32);
-	} else {
-		s_copy(cat, sig + 33, 32);
-		s_copy(cat + 32, node, 32);
-	}
-	lifox_sha256(cat, 64, root);
-
-	ret = lifox_consttime_compare(root, pk, 32) ? -3 : 0;
-	if (!ret && *with_fp) {
-		uint8_t fp[32];
-
+	if (!(index & 1u))
+		merkle_node(leaf, sig + 8, node);
+	else
+		merkle_node(sig + 8, leaf, node);
+	if (index < 2)
+		merkle_node(node, sig + 40, root);
+	else
+		merkle_node(sig + 40, node, root);
+	rc = lifox_consttime_compare(root, pk, 32) ? LIFOX_ERR_AUTH : LIFOX_OK;
+	if (!rc && has_fp) {
 		lifox_sha256(pk, 32, fp);
-		if (lifox_consttime_compare(fp, sig + 65 + LFX_WOTS_PK, 8))
-			ret = -4;
+		if (lifox_consttime_compare(fp, sig + LFX_SIG_BASE, 8))
+			rc = LIFOX_ERR_AUTH;
 	}
+	if (!rc && with_fp)
+		*with_fp = has_fp;
+	lifox_secure_zero(msg_hash, sizeof(msg_hash));
 	lifox_secure_zero(wots, LFX_WOTS_PK);
 	lifox_free(wots);
-	return ret;
+	return rc;
 }
 
 /* ---------------- Integrity ---------------- */
@@ -1068,28 +1429,14 @@ int lifox_integrity_mac_verify(const uint8_t key[32], const uint8_t *data,
 	return lifox_consttime_compare(expect, mac, 32) ? -2 : 0;
 }
 
-/* ---------------- Stream / file / string ---------------- */
-static int stream_read_all(const lifox_stream *src, uint8_t *buf,
-			   size_t cap, size_t *len)
+/* ---------------- Bounded-memory authenticated stream v2 ---------------- */
+#define LFX_FRAME_HEADER 8u
+#define LFX_FRAME_FINAL 1u
+
+static size_t stream_frame_cap(void)
 {
-	size_t total = 0;
-
-	if (!src || !src->read)
-		return -1;
-	for (;;) {
-		int r;
-
-		if (total == cap)
-			return -1;
-		r = src->read(src->ctx, buf + total, cap - total);
-		if (r < 0)
-			return -1;
-		if (!r)
-			break;
-		total += (size_t)r;
-	}
-	*len = total;
-	return 0;
+	return LIFOX_GENERIC_HEADER + LIFOX_TAG_SIZE +
+	       lifox_hetero_payload_size(LIFOX_STREAM_CHUNK / 64u);
 }
 
 static int stream_write_all(const lifox_stream *dst, const uint8_t *buf,
@@ -1097,16 +1444,69 @@ static int stream_write_all(const lifox_stream *dst, const uint8_t *buf,
 {
 	size_t off = 0;
 
-	if (!dst || !dst->write)
-		return -1;
+	if (!dst || !dst->write || (!buf && len))
+		return LIFOX_ERR_ARG;
 	while (off < len) {
 		int w = dst->write(dst->ctx, buf + off, len - off);
 
-		if (w <= 0)
-			return -1;
+		if (w <= 0 || (size_t)w > len - off)
+			return LIFOX_ERR_IO;
 		off += (size_t)w;
 	}
-	return 0;
+	return LIFOX_OK;
+}
+
+static int stream_read_up_to(const lifox_stream *src, uint8_t *buf,
+			     size_t len, size_t *got)
+{
+	size_t off = 0;
+
+	if (!src || !src->read || (!buf && len) || !got)
+		return LIFOX_ERR_ARG;
+	while (off < len) {
+		int r = src->read(src->ctx, buf + off, len - off);
+
+		if (r < 0 || (size_t)r > len - off)
+			return LIFOX_ERR_IO;
+		if (!r)
+			break;
+		off += (size_t)r;
+	}
+	*got = off;
+	return LIFOX_OK;
+}
+
+static int stream_read_exact(const lifox_stream *src, uint8_t *buf, size_t len)
+{
+	size_t got = 0;
+	int rc = stream_read_up_to(src, buf, len, &got);
+
+	if (rc)
+		return rc;
+	return got == len ? LIFOX_OK : LIFOX_ERR_FORMAT;
+}
+
+static void stream_nonce(uint8_t out[24], const uint8_t base[24], uint64_t index)
+{
+	uint64_t first;
+	size_t i;
+
+	s_copy(out, base, 24);
+	if (!index)
+		return;
+	first = s_le64(base) ^ index;
+	for (i = 0; i < 8; i++)
+		out[i] = (uint8_t)(first >> (8u * i));
+}
+
+static void stream_meta(uint8_t meta[20], uint8_t alg, int final,
+			uint64_t index)
+{
+	s_zero(meta, 20);
+	s_copy(meta, "LFXSTRM2", 8);
+	meta[8] = alg;
+	meta[9] = final ? 1u : 0u;
+	s_put64(meta + 12, index);
 }
 
 int lifox_stream_encrypt(const uint8_t key[32], const uint8_t nonce[24],
@@ -1114,150 +1514,351 @@ int lifox_stream_encrypt(const uint8_t key[32], const uint8_t nonce[24],
 			 const lifox_stream *src, const lifox_stream *dst,
 			 uint8_t alg, const uint8_t *fingerprint)
 {
-	uint8_t *buf, *out;
-	size_t len = 0, outlen = 0;
-	int ret;
+	uint8_t base[24], derived[24], meta[20], header[LFX_FRAME_HEADER];
+	uint8_t *plain = NULL, *frame = NULL;
+	size_t frame_cap = stream_frame_cap();
+	uint64_t index = 0;
+	int rc;
 
-	buf = (uint8_t *)lifox_alloc(LFX_MAX_IO);
-	out = (uint8_t *)lifox_alloc(LFX_MAX_IO + LIFOX_GENERIC_HEADER + 64);
-	if (!buf || !out) {
-		lifox_free(buf);
-		lifox_free(out);
-		return -1;
+	if (!key || !src || !src->read || !dst || !dst->write ||
+	    (alg != LIFOX_ALG_AEAD && alg != LIFOX_ALG_HETERO))
+		return LIFOX_ERR_ARG;
+	if (nonce)
+		s_copy(base, nonce, 24);
+	else if (lifox_rng_bytes(base, 24))
+		return LIFOX_ERR_RNG;
+	plain = (uint8_t *)lifox_alloc(LIFOX_STREAM_CHUNK);
+	frame = (uint8_t *)lifox_alloc(frame_cap);
+	if (!plain || !frame) {
+		rc = LIFOX_ERR_NOMEM;
+		goto out;
 	}
-	ret = stream_read_all(src, buf, LFX_MAX_IO, &len);
-	if (!ret)
-		ret = lifox_generic_encrypt(alg, key, nonce, ad, adlen, buf, len,
-					    out, LFX_MAX_IO + LIFOX_GENERIC_HEADER + 64,
-					    &outlen, fingerprint);
-	if (!ret)
-		ret = stream_write_all(dst, out, outlen);
-	lifox_secure_zero(buf, LFX_MAX_IO);
-	lifox_free(buf);
-	lifox_free(out);
-	return ret;
+	for (;;) {
+		size_t got = 0, outlen = 0;
+		int final;
+
+		rc = stream_read_up_to(src, plain, LIFOX_STREAM_CHUNK, &got);
+		if (rc)
+			goto out;
+		final = got < LIFOX_STREAM_CHUNK;
+		stream_nonce(derived, base, index);
+		stream_meta(meta, alg, final, index);
+		rc = generic_encrypt_ex(alg, key, derived, ad, adlen,
+					meta, sizeof(meta), plain, got,
+					frame, frame_cap, &outlen, fingerprint);
+		if (rc)
+			goto out;
+		s_zero(header, sizeof(header));
+		s_put32(header, (uint32_t)outlen);
+		header[4] = final ? LFX_FRAME_FINAL : 0;
+		rc = stream_write_all(dst, header, sizeof(header));
+		if (!rc)
+			rc = stream_write_all(dst, frame, outlen);
+		if (rc || final)
+			goto out;
+		if (index == LFX_U64_MAX) {
+			rc = LIFOX_ERR_LIMIT;
+			goto out;
+		}
+		index++;
+	}
+out:
+	lifox_secure_zero(base, sizeof(base));
+	if (plain) {
+		lifox_secure_zero(plain, LIFOX_STREAM_CHUNK);
+		lifox_free(plain);
+	}
+	if (frame) {
+		lifox_secure_zero(frame, frame_cap);
+		lifox_free(frame);
+	}
+	return rc;
 }
 
 int lifox_stream_decrypt(const uint8_t key[32], const uint8_t *ad,
 			 size_t adlen, const lifox_stream *src,
 			 const lifox_stream *dst)
 {
-	uint8_t *buf, *out;
-	size_t len = 0, outlen = 0;
-	int ret;
+	uint8_t base[24], expected[24], meta[20], header[LFX_FRAME_HEADER];
+	uint8_t first_fp[8], fp[8], alg = 0, flags = 0;
+	uint8_t *plain = NULL, *frame = NULL;
+	size_t frame_cap = stream_frame_cap();
+	uint64_t index = 0;
+	int rc;
 
-	buf = (uint8_t *)lifox_alloc(LFX_MAX_IO);
-	out = (uint8_t *)lifox_alloc(LFX_MAX_IO);
-	if (!buf || !out) {
-		lifox_free(buf);
-		lifox_free(out);
-		return -1;
+	if (!key || !src || !src->read || !dst || !dst->write)
+		return LIFOX_ERR_ARG;
+	plain = (uint8_t *)lifox_alloc(LIFOX_STREAM_CHUNK);
+	frame = (uint8_t *)lifox_alloc(frame_cap);
+	if (!plain || !frame) {
+		rc = LIFOX_ERR_NOMEM;
+		goto out;
 	}
-	ret = stream_read_all(src, buf, LFX_MAX_IO, &len);
-	if (!ret)
-		ret = lifox_generic_decrypt(key, ad, adlen, buf, len, out,
-					    LFX_MAX_IO, &outlen, NULL);
-	if (!ret)
-		ret = stream_write_all(dst, out, outlen);
-	lifox_secure_zero(buf, LFX_MAX_IO);
-	lifox_free(buf);
-	lifox_free(out);
-	return ret;
+	s_zero(base, sizeof(base));
+	for (;;) {
+		size_t outlen = 0;
+		uint32_t frame_len;
+		int final;
+		uint8_t parsed_alg = 0;
+
+		rc = stream_read_exact(src, header, sizeof(header));
+		if (rc)
+			goto out;
+		frame_len = s_le32(header);
+		final = header[4] & LFX_FRAME_FINAL;
+		if ((header[4] & ~LFX_FRAME_FINAL) || header[5] || header[6] ||
+		    header[7] || frame_len < LIFOX_GENERIC_HEADER + LIFOX_TAG_SIZE ||
+		    frame_len > frame_cap) {
+			rc = LIFOX_ERR_FORMAT;
+			goto out;
+		}
+		rc = stream_read_exact(src, frame, frame_len);
+		if (rc)
+			goto out;
+		if (s_le32(frame) != LFX_GENERIC_MAGIC || frame[4] != 2) {
+			rc = LIFOX_ERR_FORMAT;
+			goto out;
+		}
+		if (!index) {
+			alg = frame[5];
+			flags = frame[6];
+			s_copy(base, frame + 16, 24);
+			s_copy(first_fp, frame + 40, 8);
+		} else {
+			stream_nonce(expected, base, index);
+			if (frame[5] != alg || frame[6] != flags ||
+			    lifox_consttime_compare(frame + 16, expected, 24) ||
+			    lifox_consttime_compare(frame + 40, first_fp, 8)) {
+				rc = LIFOX_ERR_FORMAT;
+				goto out;
+			}
+		}
+		stream_meta(meta, alg, final, index);
+		rc = generic_decrypt_ex(key, ad, adlen, meta, sizeof(meta),
+					frame, frame_len, plain, LIFOX_STREAM_CHUNK,
+					&outlen, (flags & LIFOX_FLAG_FINGERPRINT) ? fp : NULL,
+					&parsed_alg);
+		if (rc)
+			goto out;
+		if (parsed_alg != alg || (!final && outlen != LIFOX_STREAM_CHUNK) ||
+		    (final && outlen >= LIFOX_STREAM_CHUNK)) {
+			rc = LIFOX_ERR_FORMAT;
+			goto out;
+		}
+		rc = stream_write_all(dst, plain, outlen);
+		if (rc)
+			goto out;
+		if (final) {
+			uint8_t extra;
+			int r = src->read(src->ctx, &extra, 1);
+
+			if (r != 0)
+				rc = r < 0 ? LIFOX_ERR_IO : LIFOX_ERR_FORMAT;
+			goto out;
+		}
+		if (index == LFX_U64_MAX) {
+			rc = LIFOX_ERR_LIMIT;
+			goto out;
+		}
+		index++;
+	}
+out:
+	lifox_secure_zero(base, sizeof(base));
+	if (plain) {
+		lifox_secure_zero(plain, LIFOX_STREAM_CHUNK);
+		lifox_free(plain);
+	}
+	if (frame) {
+		lifox_secure_zero(frame, frame_cap);
+		lifox_free(frame);
+	}
+	return rc;
 }
 
+/* ---------------- File and string adapters ---------------- */
 #if !defined(LIFOX_FREESTANDING) && !defined(LIFOX_KERNEL)
-int lifox_file_encrypt(const uint8_t key[32], const uint8_t nonce[24],
-		       const uint8_t *ad, size_t adlen,
-		       const char *inpath, const char *outpath,
-		       uint8_t alg, const uint8_t *fingerprint)
+static int file_read(void *ctx, uint8_t *buf, size_t len)
+{
+	FILE *f = (FILE *)ctx;
+	size_t n = fread(buf, 1, len, f);
+
+	if (ferror(f))
+		return -1;
+	return (int)n;
+}
+
+static int file_write(void *ctx, const uint8_t *buf, size_t len)
+{
+	FILE *f = (FILE *)ctx;
+
+	return fwrite(buf, 1, len, f) == len ? (int)len : -1;
+}
+
+static int file_sync_close(FILE *f)
+{
+	int rc = 0;
+
+	if (fflush(f))
+		rc = -1;
+#ifdef _WIN32
+	if (_commit(_fileno(f)))
+		rc = -1;
+#else
+	if (fsync(fileno(f)))
+		rc = -1;
+#endif
+	if (fclose(f))
+		rc = -1;
+	return rc;
+}
+
+static int file_temp_open(const char *outpath, char **tmpname, FILE **out)
+{
+	size_t len = 0;
+
+	while (outpath[len])
+		len++;
+#ifdef _WIN32
+	{
+		char *dir;
+		size_t i = len, dir_len;
+		UINT rc;
+
+		if (len + MAX_PATH > MAX_PATH * 4u)
+			return LIFOX_ERR_LIMIT;
+		while (i && outpath[i - 1] != '\\' && outpath[i - 1] != '/')
+			i--;
+		dir_len = i ? i - 1u : 1u;
+		if (i == 3u && outpath[1] == ':')
+			dir_len = 3u;
+		dir = (char *)lifox_alloc(dir_len + 2u);
+		*tmpname = (char *)lifox_alloc(MAX_PATH + 1u);
+		if (!dir || !*tmpname) {
+			lifox_free(dir);
+			lifox_free(*tmpname);
+			*tmpname = NULL;
+			return LIFOX_ERR_NOMEM;
+		}
+		if (i)
+			s_copy(dir, outpath, dir_len);
+		else
+			dir[0] = '.';
+		dir[dir_len] = 0;
+		rc = GetTempFileNameA(dir, "lfx", 0, *tmpname);
+		lifox_free(dir);
+		if (!rc) {
+			lifox_free(*tmpname);
+			*tmpname = NULL;
+			return LIFOX_ERR_IO;
+		}
+		*out = fopen(*tmpname, "wb");
+	}
+#else
+	{
+		int fd;
+
+		*tmpname = (char *)lifox_alloc(len + 16u);
+		if (!*tmpname)
+			return LIFOX_ERR_NOMEM;
+		s_copy(*tmpname, outpath, len);
+		s_copy(*tmpname + len, ".lifox.XXXXXX", 14);
+		fd = mkstemp(*tmpname);
+		if (fd < 0) {
+			lifox_free(*tmpname);
+			*tmpname = NULL;
+			return LIFOX_ERR_IO;
+		}
+		*out = fdopen(fd, "wb");
+		if (!*out) {
+			close(fd);
+			unlink(*tmpname);
+		}
+	}
+#endif
+	if (!*out) {
+		lifox_free(*tmpname);
+		*tmpname = NULL;
+		return LIFOX_ERR_IO;
+	}
+	return LIFOX_OK;
+}
+
+static int file_crypt(const uint8_t key[32], const uint8_t nonce[24],
+		      const uint8_t *ad, size_t adlen,
+		      const char *inpath, const char *outpath,
+		      uint8_t alg, const uint8_t *fingerprint, int decrypt)
 {
 	FILE *in = NULL, *out = NULL;
-	uint8_t *buf, *enc;
-	size_t len = 0, outlen = 0;
-	int ret = -1;
+	char *tmpname = NULL;
+	lifox_stream src, dst;
+	int rc;
 
-	buf = (uint8_t *)lifox_alloc(LFX_MAX_IO);
-	enc = (uint8_t *)lifox_alloc(LFX_MAX_IO + LIFOX_GENERIC_HEADER + 64);
-	if (!buf || !enc)
-		goto out;
+	if (!inpath || !outpath)
+		return LIFOX_ERR_ARG;
 	in = fopen(inpath, "rb");
 	if (!in)
+		return LIFOX_ERR_IO;
+	rc = file_temp_open(outpath, &tmpname, &out);
+	if (rc)
 		goto out;
-	len = fread(buf, 1, LFX_MAX_IO, in);
-	if (ferror(in))
-		goto out;
-	fclose(in);
-	in = NULL;
-	ret = lifox_generic_encrypt(alg, key, nonce, ad, adlen, buf, len, enc,
-				    LFX_MAX_IO + LIFOX_GENERIC_HEADER + 64,
-				    &outlen, fingerprint);
-	if (ret)
-		goto out;
-	out = fopen(outpath, "wb");
-	if (!out) {
-		ret = -1;
-		goto out;
+	src.read = file_read; src.write = NULL; src.ctx = in;
+	dst.read = NULL; dst.write = file_write; dst.ctx = out;
+	if (decrypt)
+		rc = lifox_stream_decrypt(key, ad, adlen, &src, &dst);
+	else
+		rc = lifox_stream_encrypt(key, nonce, ad, adlen, &src, &dst,
+					  alg, fingerprint);
+	if (fclose(in)) {
+		in = NULL;
+		if (!rc)
+			rc = LIFOX_ERR_IO;
+	} else {
+		in = NULL;
 	}
-	if (fwrite(enc, 1, outlen, out) != outlen) {
-		ret = -1;
-		goto out;
+	if (file_sync_close(out)) {
+		out = NULL;
+		if (!rc)
+			rc = LIFOX_ERR_IO;
+	} else {
+		out = NULL;
 	}
-	ret = 0;
+	if (!rc) {
+#ifdef _WIN32
+		if (!MoveFileExA(tmpname, outpath,
+				 MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+			rc = LIFOX_ERR_IO;
+#else
+		if (rename(tmpname, outpath))
+			rc = LIFOX_ERR_IO;
+#endif
+	}
 out:
 	if (in)
 		fclose(in);
 	if (out)
 		fclose(out);
-	lifox_secure_zero(buf, LFX_MAX_IO);
-	lifox_free(buf);
-	lifox_free(enc);
-	return ret;
+	if (tmpname) {
+		if (rc)
+			remove(tmpname);
+		lifox_free(tmpname);
+	}
+	return rc;
+}
+
+int lifox_file_encrypt(const uint8_t key[32], const uint8_t nonce[24],
+		       const uint8_t *ad, size_t adlen,
+		       const char *inpath, const char *outpath,
+		       uint8_t alg, const uint8_t *fingerprint)
+{
+	return file_crypt(key, nonce, ad, adlen, inpath, outpath, alg,
+			  fingerprint, 0);
 }
 
 int lifox_file_decrypt(const uint8_t key[32], const uint8_t *ad,
 		       size_t adlen, const char *inpath,
 		       const char *outpath)
 {
-	FILE *in = NULL, *out = NULL;
-	uint8_t *buf, *dec;
-	size_t len = 0, outlen = 0;
-	int ret = -1;
-
-	buf = (uint8_t *)lifox_alloc(LFX_MAX_IO);
-	dec = (uint8_t *)lifox_alloc(LFX_MAX_IO);
-	if (!buf || !dec)
-		goto out;
-	in = fopen(inpath, "rb");
-	if (!in)
-		goto out;
-	len = fread(buf, 1, LFX_MAX_IO, in);
-	if (ferror(in))
-		goto out;
-	fclose(in);
-	in = NULL;
-	ret = lifox_generic_decrypt(key, ad, adlen, buf, len, dec, LFX_MAX_IO,
-				    &outlen, NULL);
-	if (ret)
-		goto out;
-	out = fopen(outpath, "wb");
-	if (!out) {
-		ret = -1;
-		goto out;
-	}
-	if (fwrite(dec, 1, outlen, out) != outlen) {
-		ret = -1;
-		goto out;
-	}
-	ret = 0;
-out:
-	if (in)
-		fclose(in);
-	if (out)
-		fclose(out);
-	lifox_secure_zero(buf, LFX_MAX_IO);
-	lifox_free(buf);
-	lifox_free(dec);
-	return ret;
+	return file_crypt(key, NULL, ad, adlen, inpath, outpath, 0, NULL, 1);
 }
 
 int lifox_string_encrypt(const uint8_t key[32], const uint8_t nonce[24],
@@ -1283,8 +1884,8 @@ int lifox_string_decrypt(const uint8_t key[32], const uint8_t *ad,
 	size_t n = 0;
 	int ret;
 
-	if (!out || !cap)
-		return -1;
+	if (!out || !outlen || !cap)
+		return LIFOX_ERR_ARG;
 	ret = lifox_generic_decrypt(key, ad, adlen, in, inlen,
 				    (uint8_t *)out, cap - 1, &n, NULL);
 	if (ret)
@@ -1345,6 +1946,27 @@ int lifox_selftest(void)
 		if (blk[0] != 0x10 || blk[1] != 0xf1 || blk[2] != 0xe7 ||
 		    blk[3] != 0xe4)
 			return -4;
+	}
+	{
+		uint8_t key[32], nonce[24], msg[37], ct[37], dec[37], tag[16];
+		unsigned i;
+
+		for (i = 0; i < 32; i++)
+			key[i] = (uint8_t)(i * 7u + 3u);
+		for (i = 0; i < 24; i++)
+			nonce[i] = (uint8_t)(i * 5u + 1u);
+		for (i = 0; i < sizeof(msg); i++)
+			msg[i] = (uint8_t)(i * 11u);
+		if (lifox_aead_encrypt(key, nonce, NULL, 0, msg, sizeof(msg), ct, tag) ||
+		    lifox_aead_decrypt(key, nonce, NULL, 0, ct, sizeof(ct), tag, dec) ||
+		    lifox_consttime_compare(msg, dec, sizeof(msg)))
+			return -5;
+		tag[0] ^= 1;
+		if (lifox_aead_decrypt(key, nonce, NULL, 0, ct, sizeof(ct), tag, dec) !=
+		    LIFOX_ERR_AUTH)
+			return -6;
+		lifox_secure_zero(key, sizeof(key));
+		lifox_secure_zero(dec, sizeof(dec));
 	}
 	return 0;
 }

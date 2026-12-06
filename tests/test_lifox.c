@@ -1,453 +1,293 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
-/* Lifox portable math/security test harness (Windows + Linux). */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-
-#include "../lib_math/include/lifox_math.h"
-#include "../lib_security/include/lifox_security.h"
-
-#ifdef _WIN32
-#include <windows.h>
-BOOLEAN WINAPI SystemFunction036(PVOID pv, ULONG cb);
-static int os_rng(void *out, size_t len)
-{
-	while (len) {
-		ULONG take = len > 0x10000u ? 0x10000u : (ULONG)len;
-
-		if (!SystemFunction036(out, take))
-			return -1;
-		out = (uint8_t *)out + take;
-		len -= take;
-	}
-	return 0;
-}
-#else
-#include <fcntl.h>
-#include <unistd.h>
-static int os_rng(void *out, size_t len)
-{
-	int fd = open("/dev/urandom", O_RDONLY);
-
-	if (fd < 0)
-		return -1;
-	while (len) {
-		ssize_t r = read(fd, out, len);
-
-		if (r <= 0) {
-			close(fd);
-			return -1;
-		}
-		out = (uint8_t *)out + r;
-		len -= (size_t)r;
-	}
-	close(fd);
-	return 0;
-}
-#endif
+#include "lifox_security.h"
 
 static int failures;
 
-#define CHECK(cond, name) do { \
-	if (cond) { printf("PASS %s\n", name); } \
-	else { printf("FAIL %s\n", name); failures++; } \
-} while (0)
+#define CHECK(c) do { if (!(c)) { \
+	printf("FAIL %s:%d: %s\n", __func__, __LINE__, #c); return 1; \
+} } while (0)
+#define RUN(f) do { int r = f(); printf("%s %s\n", r ? "FAIL" : "PASS", #f); \
+	failures += r != 0; } while (0)
 
-typedef struct {
-	const uint8_t *buf;
-	size_t len, pos;
-} mem_reader;
-
-typedef struct {
-	uint8_t *buf;
-	size_t cap, len;
-} mem_writer;
-
-static int mem_read(void *ctx, uint8_t *buf, size_t len)
+static uint32_t rng_counter;
+static int test_rng(void *out, size_t len)
 {
-	mem_reader *r = (mem_reader *)ctx;
-	size_t left = r->len - r->pos;
+	uint8_t nonce[12] = { 0 };
+	uint8_t key[32], block[64];
+	uint8_t *dst = (uint8_t *)out;
+	size_t off = 0;
 
-	if (left < len)
-		len = left;
-	memcpy(buf, r->buf + r->pos, len);
-	r->pos += len;
-	return (int)len;
+	memset(key, 0x42, sizeof(key));
+	while (off < len) {
+		size_t n, i;
+		lifox_chacha20_block(key, rng_counter++, nonce, block);
+		n = len - off < 64 ? len - off : 64;
+		for (i = 0; i < n; i++)
+			dst[off + i] = block[i];
+		off += n;
+	}
+	lifox_secure_zero(block, sizeof(block));
+	return 0;
 }
 
-static int mem_write(void *ctx, const uint8_t *buf, size_t len)
+static void pattern(uint8_t *p, size_t n, uint32_t seed)
 {
-	mem_writer *w = (mem_writer *)ctx;
-
-	if (w->len + len > w->cap)
-		return -1;
-	memcpy(w->buf + w->len, buf, len);
-	w->len += len;
-	return (int)len;
-}
-
-static void hexdump(const char *tag, const uint8_t *p, size_t n)
-{
+	uint32_t x = seed ? seed : 1;
 	size_t i;
+	for (i = 0; i < n; i++) {
+		x ^= x << 13; x ^= x >> 17; x ^= x << 5;
+		p[i] = (uint8_t)(x >> 16);
+	}
+}
 
-	printf("%s", tag);
-	for (i = 0; i < n && i < 32; i++)
-		printf("%02x", p[i]);
-	printf("\n");
+static int test_vectors(void)
+{
+	static const uint8_t sha_abc[32] = {
+		0xba,0x78,0x16,0xbf,0x8f,0x01,0xcf,0xea,0x41,0x41,0x40,0xde,0x5d,0xae,0x22,0x23,
+		0xb0,0x03,0x61,0xa3,0x96,0x17,0x7a,0x9c,0xb4,0x10,0xff,0x61,0xf2,0x00,0x15,0xad
+	};
+	static const uint8_t hmac_expect[32] = {
+		0xb0,0x34,0x4c,0x61,0xd8,0xdb,0x38,0x53,0x5c,0xa8,0xaf,0xce,0xaf,0x0b,0xf1,0x2b,
+		0x88,0x1d,0xc2,0x00,0xc9,0x83,0x3d,0xa7,0x26,0xe9,0x37,0x6c,0x2e,0x32,0xcf,0xf7
+	};
+	static const uint8_t poly_key[32] = {
+		0x85,0xd6,0xbe,0x78,0x57,0x55,0x6d,0x33,0x7f,0x44,0x52,0xfe,0x42,0xd5,0x06,0xa8,
+		0x01,0x03,0x80,0x8a,0xfb,0x0d,0xb2,0xfd,0x4a,0xbf,0xf6,0xaf,0x41,0x49,0xf5,0x1b
+	};
+	static const uint8_t poly_expect[16] = {
+		0xa8,0x06,0x1d,0xc1,0x30,0x51,0x36,0xc6,0xc2,0x2b,0x8b,0xaf,0x0c,0x01,0x27,0xa9
+	};
+	uint8_t hkey[20], out[64], nonce[12] = { 0 };
+
+	CHECK(lifox_math_selftest() == 0);
+	CHECK(lifox_selftest() == 0);
+	lifox_sha256("abc", 3, out);
+	CHECK(memcmp(out, sha_abc, 32) == 0);
+	memset(hkey, 0x0b, sizeof(hkey));
+	lifox_hmac_sha256(hkey, sizeof(hkey), (const uint8_t *)"Hi There", 8, out);
+	CHECK(memcmp(out, hmac_expect, 32) == 0);
+	CHECK(lifox_poly1305(poly_key, (const uint8_t *)"Cryptographic Forum Research Group", 34, out) == 0);
+	CHECK(memcmp(out, poly_expect, 16) == 0);
+	memset(out, 0, sizeof(out));
+	CHECK(lifox_chacha20_xor(poly_key, UINT32_MAX, nonce, out, out, 64) == 0);
+	CHECK(lifox_chacha20_xor(poly_key, UINT32_MAX, nonce, out, out, 65) == -1);
+	return 0;
+}
+
+static int test_aead(void)
+{
+	static const size_t sizes[] = { 0,1,15,16,17,31,32,33,63,64,65,255,1024,32768 };
+	uint8_t key[32], nonce[24], ad[37], tag[16], saved[16];
+	uint8_t *pt, *ct, *dec;
+	size_t i, n;
+
+	pattern(key, sizeof(key), 1); pattern(nonce, sizeof(nonce), 2);
+	pattern(ad, sizeof(ad), 3);
+	pt = malloc(32768); ct = malloc(32768); dec = malloc(32768);
+	CHECK(pt && ct && dec);
+	for (i = 0; i < sizeof(sizes) / sizeof(sizes[0]); i++) {
+		n = sizes[i]; pattern(pt, n, (uint32_t)n + 7);
+		CHECK(lifox_aead_encrypt(key, nonce, ad, sizeof(ad), pt, n, ct, tag) == 0);
+		CHECK(lifox_aead_decrypt(key, nonce, ad, sizeof(ad), ct, n, tag, dec) == 0);
+		CHECK(n == 0 || memcmp(pt, dec, n) == 0);
+		memcpy(saved, tag, 16); tag[n % 16] ^= 1;
+		CHECK(lifox_aead_decrypt(key, nonce, ad, sizeof(ad), ct, n, tag, dec) == LIFOX_ERR_AUTH);
+		memcpy(tag, saved, 16);
+		if (n) {
+			ct[n / 2] ^= 1;
+			CHECK(lifox_aead_decrypt(key, nonce, ad, sizeof(ad), ct, n, tag, dec) == LIFOX_ERR_AUTH);
+			ct[n / 2] ^= 1;
+		}
+		ad[0] ^= 1;
+		CHECK(lifox_aead_decrypt(key, nonce, ad, sizeof(ad), ct, n, tag, dec) == LIFOX_ERR_AUTH);
+		ad[0] ^= 1;
+	}
+	n = 1024; pattern(pt, n, 99);
+	CHECK(lifox_aead_encrypt(key, nonce, NULL, 0, pt, n, pt, tag) == 0);
+	CHECK(lifox_aead_decrypt(key, nonce, NULL, 0, pt, n, tag, pt) == 0);
+	pattern(dec, n, 99); CHECK(memcmp(pt, dec, n) == 0);
+	free(pt); free(ct); free(dec);
+	return 0;
+}
+
+static int test_generic(void)
+{
+	uint8_t key[32] = { 0 }, nonce[24] = { 0 }, ad[9] = { 1,2,3 };
+	uint8_t pt[200], fp[8], gotfp[8], out[512], dec[256], bad[512];
+	size_t n, dn, i;
+	int alg;
+
+	pattern(pt, sizeof(pt), 19); pattern(fp, sizeof(fp), 23);
+	for (alg = LIFOX_ALG_AEAD; alg <= LIFOX_ALG_HETERO; alg++) {
+		CHECK(lifox_generic_encrypt((uint8_t)alg, key, nonce, ad, sizeof(ad),
+			pt, sizeof(pt), out, sizeof(out), &n, fp) == 0);
+		memset(gotfp, 0, sizeof(gotfp));
+		CHECK(lifox_generic_decrypt(key, ad, sizeof(ad), out, n, dec,
+			sizeof(dec), &dn, gotfp) == 0);
+		CHECK(dn == sizeof(pt) && memcmp(dec, pt, sizeof(pt)) == 0);
+		CHECK(memcmp(gotfp, fp, 8) == 0);
+		for (i = 0; i < LIFOX_GENERIC_HEADER; i++) {
+			memcpy(bad, out, n); bad[i] ^= 1;
+			CHECK(lifox_generic_decrypt(key, ad, sizeof(ad), bad, n, dec,
+				sizeof(dec), &dn, NULL) != 0);
+		}
+		memcpy(bad, out, n); bad[n - 1] ^= 1;
+		CHECK(lifox_generic_decrypt(key, ad, sizeof(ad), bad, n, dec,
+			sizeof(dec), &dn, NULL) == LIFOX_ERR_AUTH);
+		CHECK(lifox_generic_decrypt(key, ad, sizeof(ad), out, n - 1, dec,
+			sizeof(dec), &dn, NULL) != 0);
+		memcpy(bad, out, n); bad[4] = 1;
+		CHECK(lifox_generic_decrypt(key, ad, sizeof(ad), bad, n, dec,
+			sizeof(dec), &dn, NULL) == LIFOX_ERR_FORMAT);
+	}
+	n = 99;
+	CHECK(lifox_generic_encrypt(LIFOX_ALG_AEAD, key, nonce, NULL, 0, pt,
+		sizeof(pt), out, 10, &n, NULL) == LIFOX_ERR_SPACE && n == 0);
+	CHECK(lifox_generic_encrypt(LIFOX_ALG_AEAD, key, nonce, NULL, 0, NULL,
+		0, out, sizeof(out), &n, NULL) == 0);
+	CHECK(lifox_generic_decrypt(key, NULL, 0, out, n, NULL, 0, &dn, NULL) == 0 && dn == 0);
+	return 0;
+}
+
+static int test_hetero(void)
+{
+	uint8_t key[32] = { 0 }, nonce[24] = { 0 };
+	uint8_t a[256], b[256], sum[256], expect[256];
+	uint8_t pa[1200], pb[1200], pc[1200], dec[512];
+	size_t an, bn, cn, dn, j;
+
+	pattern(a, sizeof(a), 31); pattern(b, sizeof(b), 37);
+	CHECK(lifox_hetero_encode(key, nonce, a, sizeof(a), LIFOX_HETERO_ADD_ALL,
+		pa, sizeof(pa), &an) == 0);
+	CHECK(lifox_hetero_encode(key, nonce, b, sizeof(b), LIFOX_HETERO_ADD_ALL,
+		pb, sizeof(pb), &bn) == 0);
+	CHECK(lifox_hetero_eval_add(pa, an, pb, bn, pc, sizeof(pc), &cn) == 0);
+	CHECK(lifox_hetero_decode(key, pc, cn, sum, sizeof(sum), &dn) == 0);
+	/* All 256 bytes are evaluated as 32 little-endian 64-bit words. */
+	for (j = 0; j < 32; j++) {
+		uint64_t x, y;
+		memcpy(&x, a + j * 8, 8); memcpy(&y, b + j * 8, 8);
+		x += y; memcpy(expect + j * 8, &x, 8);
+	}
+	CHECK(dn == sizeof(expect) && memcmp(sum, expect, sizeof(expect)) == 0);
+	CHECK(lifox_hetero_eval_scale(pa, an, 3, pc, sizeof(pc), &cn) == 0);
+	CHECK(lifox_hetero_decode(key, pc, cn, sum, sizeof(sum), &dn) == 0);
+	for (j = 0; j < 32; j++) {
+		uint64_t x; memcpy(&x, a + j * 8, 8); x *= 3;
+		memcpy(expect + j * 8, &x, 8);
+	}
+	CHECK(memcmp(sum, expect, sizeof(expect)) == 0);
+	memcpy(pc, pa, an);
+	CHECK(lifox_hetero_eval_add(pc, an, pb, bn, pc, an, &cn) == 0);
+	CHECK(lifox_hetero_eval_scale(pa, an, 0, pc, sizeof(pc), &cn) == LIFOX_ERR_ARG);
+	CHECK(lifox_hetero_encode(key, nonce, NULL, 0, 0, pa, sizeof(pa), &an) == 0);
+	CHECK(lifox_hetero_decode(key, pa, an, NULL, 0, &dn) == 0 && dn == 0);
+	pa[5] = 3;
+	CHECK(lifox_hetero_decode(key, pa, an, dec, sizeof(dec), &dn) != 0);
+	return 0;
+}
+
+static int test_signature(void)
+{
+	lifox_signer signer;
+	uint8_t sig[2300], badpk[32], msg[32];
+	size_t n, valid_n;
+	int i, has_fp;
+
+	CHECK(lifox_signer_init(&signer) == 0);
+	CHECK(lifox_signer_sign(&signer, (const uint8_t *)"small", 5, sig, 4, &n, 1) == LIFOX_ERR_SPACE);
+	for (i = 0; i < 4; i++) {
+		memset(msg, i + 1, sizeof(msg));
+		CHECK(lifox_signer_sign(&signer, msg, sizeof(msg), sig, sizeof(sig), &n, 1) == 0);
+		CHECK(sig[5] == i);
+		CHECK(lifox_sig_verify(signer.pk, msg, sizeof(msg), sig, n, NULL) == 0);
+		has_fp = 0; CHECK(lifox_sig_verify(signer.pk, msg, sizeof(msg), sig, n, &has_fp) == 0 && has_fp == 1);
+		msg[0] ^= 1; CHECK(lifox_sig_verify(signer.pk, msg, sizeof(msg), sig, n, NULL) == LIFOX_ERR_AUTH);
+		msg[0] ^= 1; sig[100] ^= 1;
+		CHECK(lifox_sig_verify(signer.pk, msg, sizeof(msg), sig, n, NULL) != 0);
+		sig[100] ^= 1;
+	}
+	valid_n = n;
+	CHECK(lifox_signer_sign(&signer, msg, sizeof(msg), sig, sizeof(sig), &n, 0) == LIFOX_ERR_STATE);
+	memcpy(badpk, signer.pk, 32); badpk[0] ^= 1;
+	CHECK(lifox_sig_verify(badpk, msg, sizeof(msg), sig, valid_n, NULL) != 0);
+	lifox_signer_clear(&signer);
+	return 0;
+}
+
+static int test_integrity_math(void)
+{
+	uint8_t data[10000], bad[10000], mac[32], key[32] = { 0 };
+	lifox_regularity d;
+	lifox_gf2m a, b, c, e, inv;
+	uint32_t subset[100], subset2[100];
+	size_t off = 0;
+	int i, n;
+
+	pattern(data, sizeof(data), 51);
+	CHECK(lifox_integrity_public_digest(data, sizeof(data), 256, &d) == 0);
+	CHECK(lifox_integrity_public_verify(data, sizeof(data), &d, &off) == 0);
+	CHECK(lifox_regularity_update(&d, data, 1) == -1);
+	CHECK(lifox_regularity_final(&d) == 0);
+	memcpy(bad, data, sizeof(data)); bad[2600] ^= 1;
+	CHECK(lifox_integrity_public_verify(bad, sizeof(bad), &d, &off) != 0);
+	CHECK(off == 2560);
+	CHECK(lifox_integrity_mac(key, data, sizeof(data), mac) == 0);
+	CHECK(lifox_integrity_mac_verify(key, data, sizeof(data), mac) == 0);
+	mac[0] ^= 1; CHECK(lifox_integrity_mac_verify(key, data, sizeof(data), mac) != 0);
+
+	for (i = 0; i < 20; i++) {
+		uint64_t x = 0x123456789abcdef0ULL + (uint64_t)i;
+		CHECK(lifox_gf2m_random(&a) == 0);
+		CHECK(lifox_gf2m_random(&b) == 0);
+		CHECK(lifox_gf2m_mul(&a, &b, &c) == 0);
+		e = b; CHECK(lifox_gf2m_mul(&a, &e, &e) == 0);
+		CHECK(memcmp(c.row, e.row, sizeof(c.row)) == 0);
+		CHECK(lifox_gf2m_apply(&c, x) == lifox_gf2m_apply(&a, lifox_gf2m_apply(&b, x)));
+		CHECK(lifox_gf2m_inv(&a, &inv) == 0);
+		CHECK(lifox_gf2m_mul(&a, &inv, &e) == 0);
+		lifox_gf2m_identity(&b); CHECK(memcmp(e.row, b.row, sizeof(e.row)) == 0);
+	}
+	CHECK(lifox_sample_subset(100, 0, key, NULL, 0) == 0);
+	n = lifox_sample_subset(100, 10, key, subset, 10);
+	CHECK(n == 10 && lifox_sample_subset(100, 10, key, subset2, 10) == 10);
+	CHECK(memcmp(subset, subset2, 10 * sizeof(uint32_t)) == 0);
+	for (i = 0; i < 10; i++) {
+		CHECK(subset[i] < 100 && (i == 0 || subset[i] > subset[i - 1]));
+	}
+	CHECK(lifox_sample_subset(10, 20, key, subset, 10) == 10);
+	return 0;
+}
+
+static int test_fuzz_inputs(void)
+{
+	uint8_t key[32] = { 0 }, in[256], out[256];
+	size_t n, i;
+	int iter;
+
+	for (iter = 0; iter < 2000; iter++) {
+		n = (size_t)(iter * 37u % 257u);
+		pattern(in, n, (uint32_t)iter + 77);
+		for (i = 0; i < n; i += 17)
+			in[i] ^= (uint8_t)iter;
+		(void)lifox_generic_decrypt(key, NULL, 0, in, n, out, sizeof(out), &n, NULL);
+	}
+	return 0;
 }
 
 int main(void)
 {
-	uint8_t key[32], nonce[24], pt[512], ct[1024], dec[1024], tag[16];
-	uint8_t payload[8192], payload2[8192], eval[8192];
-	uint8_t pk[32], sk[32], sig[4096], fp[8], mac[32];
-	size_t plen = 0, plen2 = 0, elen = 0, dlen = 0, siglen = 0, off = 0;
-	lifox_regularity dig;
-	int wf = 0, rc;
-
-	setvbuf(stdout, NULL, _IONBF, 0);
-	lifox_math_set_rng(os_rng);
-
-	/* 1. KATs */
-	CHECK(lifox_selftest() == 0, "KAT sha256/chacha20/poly1305");
-
-	/* 2. AEAD */
-	CHECK(lifox_rng_bytes(key, 32) == 0 && lifox_rng_bytes(nonce, 24) == 0,
-	      "RNG os entropy");
-	memset(pt, 0x5a, sizeof(pt));
-	CHECK(lifox_aead_encrypt(key, nonce, (const uint8_t *)"ad", 2, pt, 200,
-				 ct, tag) == 0, "AEAD encrypt");
-	CHECK(lifox_aead_decrypt(key, nonce, (const uint8_t *)"ad", 2, ct, 200,
-				 tag, dec) == 0 && memcmp(dec, pt, 200) == 0,
-	      "AEAD roundtrip");
-	tag[0] ^= 1;
-	CHECK(lifox_aead_decrypt(key, nonce, (const uint8_t *)"ad", 2, ct, 200,
-				 tag, dec) == -2, "AEAD tamper rejected");
-	tag[0] ^= 1;
-
-	/* 3. Heteromorphic ADD-only: roundtrip + additive homomorphism */
-	{
-		uint8_t m2[200];
-		int ok = 1;
-
-		for (size_t i = 0; i < sizeof(m2); i++)
-			m2[i] = (uint8_t)(i * 7 + 3);
-
-		CHECK(lifox_hetero_encode(key, nonce, pt, 200,
-					  LIFOX_HETERO_ADD_ALL, payload,
-					  sizeof(payload), &plen) == 0,
-		      "Hetero encode ADD");
-		CHECK(lifox_hetero_seal(key, nonce, NULL, 0, payload, plen, ct,
-					sizeof(ct), &dlen) == 0,
-		      "Hetero seal");
-		CHECK(lifox_hetero_open(key, nonce, NULL, 0, ct, dlen, payload,
-					sizeof(payload), &plen2) == 0,
-		      "Hetero open");
-		CHECK(lifox_hetero_decode(key, payload, plen2, dec, sizeof(dec),
-					  &dlen) == 0 && dlen == 200 &&
-		      memcmp(dec, pt, 200) == 0, "Hetero roundtrip");
-
-		CHECK(lifox_hetero_encode(key, nonce, m2, 200,
-					  LIFOX_HETERO_ADD_ALL, payload2,
-					  sizeof(payload2), &plen2) == 0,
-		      "Hetero encode m2");
-		CHECK(lifox_hetero_eval_add(payload, plen, payload2, plen2, eval,
-					    sizeof(eval), &elen) == 0,
-		      "Hetero eval add");
-		CHECK(lifox_hetero_decode(key, eval, elen, dec, sizeof(dec),
-					  &dlen) == 0, "Hetero eval decode");
-		for (size_t j = 0; j < 200 / 8; j++) {
-			uint64_t a, b, z;
-
-			memcpy(&a, pt + j * 8, 8);
-			memcpy(&b, m2 + j * 8, 8);
-			memcpy(&z, dec + j * 8, 8);
-			if (z != a + b)
-				ok = 0;
-		}
-		CHECK(ok, "Hetero additive homomorphism");
-
-		CHECK(lifox_hetero_encode(key, nonce, pt, 200,
-					  LIFOX_HETERO_XOR_ALL, payload,
-					  sizeof(payload), &plen) == 0,
-		      "Hetero encode XOR");
-		CHECK(lifox_hetero_encode(key, nonce, m2, 200,
-					  LIFOX_HETERO_XOR_ALL, payload2,
-					  sizeof(payload2), &plen2) == 0,
-		      "Hetero encode XOR m2");
-		CHECK(lifox_hetero_eval_add(payload, plen, payload2, plen2, eval,
-					    sizeof(eval), &elen) == 0,
-		      "Hetero XOR eval");
-		CHECK(lifox_hetero_decode(key, eval, elen, dec, sizeof(dec),
-					  &dlen) == 0, "Hetero XOR decode");
-		ok = 1;
-		for (size_t i = 0; i < 200; i++)
-			if (dec[i] != (uint8_t)(pt[i] ^ m2[i]))
-				ok = 0;
-		CHECK(ok, "Hetero XOR homomorphism");
-	}
-
-	/* 4. eval scale (ADD domain only) */
-	{
-		uint8_t m[128];
-		int ok = 1;
-
-		for (size_t i = 0; i < sizeof(m); i++)
-			m[i] = (uint8_t)(i + 1);
-		CHECK(lifox_hetero_encode(key, nonce, m, sizeof(m),
-					  LIFOX_HETERO_ADD_ALL, payload,
-					  sizeof(payload), &plen) == 0,
-		      "Scale encode");
-		CHECK(lifox_hetero_eval_scale(payload, plen, 3, eval,
-					      sizeof(eval), &elen) == 0,
-		      "Scale eval");
-		CHECK(lifox_hetero_decode(key, eval, elen, dec, sizeof(dec),
-					  &dlen) == 0, "Scale decode");
-		for (size_t j = 0; j < sizeof(m) / 8; j++) {
-			uint64_t a, z;
-
-			memcpy(&a, m + j * 8, 8);
-			memcpy(&z, dec + j * 8, 8);
-			if (z != a * 3)
-				ok = 0;
-		}
-		CHECK(ok, "Scale additive homomorphism");
-	}
-
-	/* 5. Generic envelope + fingerprint */
-	{
-		uint8_t fp_out[8];
-		size_t glen = 0;
-
-		CHECK(lifox_generic_encrypt(LIFOX_ALG_AEAD, key, nonce,
-					    (const uint8_t *)"hdr", 3, pt, 100,
-					    ct, sizeof(ct), &glen, fp) == 0,
-		      "Generic AEAD encrypt");
-		CHECK(lifox_generic_decrypt(key, (const uint8_t *)"hdr", 3, ct,
-					    glen, dec, sizeof(dec), &dlen,
-					    fp_out) == 0 && dlen == 100,
-		      "Generic auto-decrypt AEAD");
-		CHECK(memcmp(fp, fp_out, 8) == 0, "Generic fingerprint");
-
-		CHECK(lifox_generic_encrypt(LIFOX_ALG_HETERO, key, nonce,
-					    (const uint8_t *)"hdr", 3, pt, 100,
-					    ct, sizeof(ct), &glen, NULL) == 0,
-		      "Generic hetero encrypt");
-		CHECK(lifox_generic_decrypt(key, (const uint8_t *)"hdr", 3, ct,
-					    glen, dec, sizeof(dec), &dlen,
-					    NULL) == 0 && dlen == 100,
-		      "Generic auto-decrypt hetero");
-	}
-
-	/* 6. Signature */
-	CHECK(lifox_sig_keypair(pk, sk) == 0, "Sig keypair");
-	CHECK(lifox_sig_sign(sk, 0, (const uint8_t *)"msg0", 4, sig,
-			     sizeof(sig), &siglen, 1) == 0, "Sig sign fp");
-	CHECK(lifox_sig_verify(pk, (const uint8_t *)"msg0", 4, sig, siglen,
-			       &wf) == 0 && wf == 1, "Sig verify fp");
-	CHECK(lifox_sig_sign(sk, 1, (const uint8_t *)"msg1", 4, sig,
-			     sizeof(sig), &siglen, 0) == 0, "Sig sign no-fp");
-	CHECK(lifox_sig_verify(pk, (const uint8_t *)"msg1", 4, sig, siglen,
-			       &wf) == 0 && wf == 0, "Sig verify no-fp");
-	CHECK(lifox_sig_verify(pk, (const uint8_t *)"msgX", 4, sig, siglen,
-			       &wf) != 0, "Sig tamper rejected");
-
-	/* 7. Integrity public + damage localization */
-	{
-		uint8_t data[1024];
-
-		for (size_t i = 0; i < sizeof(data); i++)
-			data[i] = (uint8_t)(i * 31 + 7);
-		CHECK(lifox_integrity_public_digest(data, sizeof(data), 64,
-						    &dig) == 0,
-		      "Integrity public digest");
-		CHECK(lifox_integrity_public_verify(data, sizeof(data), &dig,
-						    NULL) == 0,
-		      "Integrity public verify");
-		data[300] ^= 0xff;
-		rc = lifox_integrity_public_verify(data, sizeof(data), &dig,
-						   &off);
-		CHECK(rc == -2 && off == 256, "Integrity damage localization");
-		data[300] ^= 0xff;
-	}
-
-	/* 8. Integrity keyed MAC */
-	CHECK(lifox_integrity_mac(key, pt, 200, mac) == 0, "Integrity MAC");
-	CHECK(lifox_integrity_mac_verify(key, pt, 200, mac) == 0,
-	      "Integrity MAC verify");
-	pt[0] ^= 1;
-	CHECK(lifox_integrity_mac_verify(key, pt, 200, mac) == -2,
-	      "Integrity MAC tamper");
-	pt[0] ^= 1;
-
-	/* 9. File encrypt/decrypt */
-	{
-		const char *in = "lifox_test_in.bin";
-		const char *encf = "lifox_test_enc.bin";
-		const char *outf = "lifox_test_out.bin";
-		FILE *f = fopen(in, "wb");
-		size_t n = 0;
-
-		if (f) {
-			n = fwrite(pt, 1, 200, f);
-			fclose(f);
-		}
-		CHECK(n == 200, "File write input");
-		CHECK(lifox_file_encrypt(key, nonce, NULL, 0, in, encf,
-					 LIFOX_ALG_HETERO, fp) == 0,
-		      "File encrypt");
-		CHECK(lifox_file_decrypt(key, NULL, 0, encf, outf) == 0,
-		      "File decrypt");
-		f = fopen(outf, "rb");
-		if (f) {
-			n = fread(dec, 1, sizeof(dec), f);
-			fclose(f);
-		} else {
-			n = 0;
-		}
-		CHECK(n == 200 && memcmp(dec, pt, 200) == 0,
-		      "File roundtrip");
-		remove(in);
-		remove(encf);
-		remove(outf);
-	}
-
-	/* 10. String */
-	{
-		const char *s = "Lifox 异态加密：A+B 与 A xor B 共存。";
-		char back[256];
-		size_t blen = 0;
-
-		CHECK(lifox_string_encrypt(key, nonce, NULL, 0, s, ct,
-					   sizeof(ct), &dlen,
-					   LIFOX_ALG_AEAD) == 0,
-		      "String encrypt");
-		CHECK(lifox_string_decrypt(key, NULL, 0, ct, dlen, back,
-					   sizeof(back), &blen) == 0 &&
-		      strcmp(back, s) == 0, "String roundtrip");
-	}
-
-	/* 11. Stream */
-	{
-		mem_reader rd = { pt, 200, 0 };
-		mem_writer wr = { ct, sizeof(ct), 0 };
-		lifox_stream src = { mem_read, NULL, &rd };
-		lifox_stream dst = { NULL, mem_write, &wr };
-		uint8_t back[256];
-
-		CHECK(lifox_stream_encrypt(key, nonce, NULL, 0, &src, &dst,
-					   LIFOX_ALG_AEAD, fp) == 0,
-		      "Stream encrypt");
-		rd.buf = ct;
-		rd.len = wr.len;
-		rd.pos = 0;
-		wr.buf = back;
-		wr.cap = sizeof(back);
-		wr.len = 0;
-		CHECK(lifox_stream_decrypt(key, NULL, 0, &src, &dst) == 0 &&
-		      wr.len == 200 && memcmp(back, pt, 200) == 0,
-		      "Stream roundtrip");
-	}
-
-	/* 12. PFR health */
-	{
-		uint8_t buf[4096];
-
-		CHECK(lifox_rng_bytes(buf, sizeof(buf)) == 0, "PFR sample");
-		CHECK(lifox_pfr_health(buf, sizeof(buf)) == 0, "PFR random pass");
-		memset(buf, 0, sizeof(buf));
-		CHECK(lifox_pfr_health(buf, sizeof(buf)) != 0,
-		      "PFR structured fail");
-	}
-
-	/* 13. GF(2) inverse */
-	{
-		lifox_gf2m a, inv, prod;
-
-		CHECK(lifox_gf2m_random(&a) == 0, "GF2 random");
-		CHECK(lifox_gf2m_inv(&a, &inv) == 0, "GF2 inverse");
-		CHECK(lifox_gf2m_mul(&a, &inv, &prod) == 0, "GF2 multiply");
-		{
-			int ok = 1;
-
-			for (unsigned i = 0; i < 64; i++) {
-				if (lifox_gf2m_apply(&prod, 1ULL << i) != (1ULL << i))
-					ok = 0;
-			}
-			CHECK(ok, "GF2 A*A^-1=I");
-		}
-	}
-
-	/* 14. Tiler aperiodicity */
-	{
-		lifox_tiler t;
-		int periodic = 0;
-
-		lifox_tiler_init(&t, key);
-		for (uint32_t p = 1; p < 256 && !periodic; p++) {
-			uint32_t i;
-
-			for (i = 0; i < 512; i++) {
-				if (lifox_tiler_bit(&t, i) != lifox_tiler_bit(&t, i + p))
-					break;
-			}
-			if (i == 512)
-				periodic = 1;
-		}
-		CHECK(!periodic, "Tiler no short period");
-		CHECK(lifox_tiler_bit(&t, 7) == lifox_tiler_bit(&t, 7),
-		      "Tiler deterministic");
-	}
-
-	/* 15. Cluster */
-	{
-		lifox_cluster c1, c2;
-		uint8_t d1[32], d2[32];
-
-		lifox_cluster_init(&c1, key);
-		lifox_cluster_init(&c2, key);
-		lifox_cluster_mutate(&c1, 5);
-		lifox_cluster_mutate(&c2, 5);
-		lifox_cluster_derive(&c1, d1);
-		lifox_cluster_derive(&c2, d2);
-		CHECK(memcmp(d1, d2, 32) == 0, "Cluster deterministic");
-		lifox_cluster_init(&c2, pt);
-		lifox_cluster_mutate(&c2, 5);
-		lifox_cluster_derive(&c2, d2);
-		CHECK(memcmp(d1, d2, 32) != 0, "Cluster seed separation");
-	}
-
-	/* 16. Subset sampling */
-	{
-		uint32_t sub[16];
-		int n = lifox_sample_subset(100, 10, key, sub, 16);
-		int ok = (n == 10);
-
-		for (int i = 0; i < n && ok; i++) {
-			if (sub[i] >= 100)
-				ok = 0;
-			if (i && sub[i] <= sub[i - 1])
-				ok = 0;
-		}
-		CHECK(ok, "Subset sampling");
-	}
-
-	/* 17. TC hash */
-	{
-		uint8_t h1[32], h2[32];
-		uint8_t dom[16];
-
-		memset(dom, 1, sizeof(dom));
-		lifox_tc_hash(pt, 200, dom, h1);
-		lifox_tc_hash(pt, 200, dom, h2);
-		CHECK(memcmp(h1, h2, 32) == 0, "TC hash deterministic");
-		dom[0] ^= 1;
-		lifox_tc_hash(pt, 200, dom, h2);
-		CHECK(memcmp(h1, h2, 32) != 0, "TC hash domain separation");
-	}
-
-	printf("%s\n", failures ? "SOME TESTS FAILED" : "ALL TESTS PASSED");
-	hexdump("tag=", tag, 16);
+	lifox_math_set_rng(test_rng);
+	RUN(test_vectors);
+	RUN(test_aead);
+	RUN(test_generic);
+	RUN(test_hetero);
+	RUN(test_signature);
+	RUN(test_integrity_math);
+	RUN(test_fuzz_inputs);
+	printf("CORE_RESULT failures=%d\n", failures);
 	return failures ? 1 : 0;
 }
-

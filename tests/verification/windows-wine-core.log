@@ -1,0 +1,10 @@
+wine: created the configuration directory '/tmp/lifox-wine'
+wine: failed to open L"C:\\windows\\syswow64\\rundll32.exe": c0000135
+PASS test_vectors
+PASS test_aead
+PASS test_generic
+PASS test_hetero
+PASS test_signature
+PASS test_integrity_math
+PASS test_fuzz_inputs
+CORE_RESULT failures=0

@@ -1,0 +1,3 @@
+PASS test_streams
+PASS test_files
+IO_RESULT failures=0

@@ -1,0 +1,3 @@
+mkdir -p build
+x86_64-w64-mingw32-gcc -Ilib_math/include -Ilib_security/include -O2 -g -Wall -Wextra -Wpedantic -Werror -std=c11 tests/test_lifox.c lib_math/src/lifox_math.c lib_security/src/lifox_security.c -o build/test_core.exe
+x86_64-w64-mingw32-gcc -Ilib_math/include -Ilib_security/include -O2 -g -Wall -Wextra -Wpedantic -Werror -std=c11 tests/test_io.c lib_math/src/lifox_math.c lib_security/src/lifox_security.c -o build/test_io.exe

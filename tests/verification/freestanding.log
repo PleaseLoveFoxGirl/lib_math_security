@@ -1,0 +1,22 @@
+cc -Ilib_math/include -Ilib_security/include -O2 -g -Wall -Wextra -Wpedantic -Werror -std=c11 -DLIFOX_FREESTANDING \
+	-ffreestanding -fno-builtin -fno-stack-protector -c lib_math/src/lifox_math.c -o build/math-free.o
+cc -Ilib_math/include -Ilib_security/include -O2 -g -Wall -Wextra -Wpedantic -Werror -std=c11 -DLIFOX_FREESTANDING \
+	-ffreestanding -fno-builtin -fno-stack-protector -c lib_security/src/lifox_security.c -o build/security-free.o
+
+build/math-free.o:
+
+build/security-free.o:
+                 U lifox_chacha20_block
+                 U lifox_chacha20_xor
+                 U lifox_consttime_compare
+                 U lifox_hchacha20
+                 U lifox_regularity_digest
+                 U lifox_regularity_verify
+                 U lifox_rng_bytes
+                 U lifox_secure_zero
+                 U lifox_sha256
+                 U lifox_sha256_final
+                 U lifox_sha256_init
+                 U lifox_sha256_update
+                 U lifox_tiler_bit
+                 U lifox_tiler_init

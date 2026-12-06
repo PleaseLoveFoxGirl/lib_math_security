@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-2.0-only
 # Bridge only: the host kernel tree provides lifox_crypto.o and lifox_memory.o.
-obj-y += lifox_integrity.o
+obj-m += lifox_integrity.o
 
 ccflags-y += -I$(src)/../../lib_math/include
 ccflags-y += -I$(src)/../../lib_security/include

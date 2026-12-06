@@ -1,0 +1,12 @@
+build/
+tests/run*/
+*.o
+*.a
+*.ko
+*.mod
+*.mod.c
+.*.cmd
+.*.d
+.tmp_versions/
+Module.symvers
+modules.order

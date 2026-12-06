@@ -11,6 +11,8 @@
 #include <linux/module.h>
 #include <linux/random.h>
 #include <linux/init.h>
+#include <linux/errno.h>
+#include <linux/slab.h>
 
 #include "../../lib_math/src/lifox_math.c"
 
@@ -26,9 +28,17 @@ static int lifox_kernel_rng(void *out, size_t len)
 static int __init lifox_math_kernel_init(void)
 {
 	lifox_math_set_rng(lifox_kernel_rng);
+	if (lifox_math_selftest())
+		return -EINVAL;
+	pr_info("lifox_math: selftest passed\n");
 	return 0;
 }
+static void __exit lifox_math_kernel_exit(void)
+{
+	pr_info("lifox_math: unloaded\n");
+}
 module_init(lifox_math_kernel_init);
+module_exit(lifox_math_kernel_exit);
 
 /* Primitives referenced by the lib_security kernel bridge. */
 EXPORT_SYMBOL(lifox_sha256);
@@ -42,6 +52,8 @@ EXPORT_SYMBOL(lifox_consttime_compare);
 EXPORT_SYMBOL(lifox_secure_zero);
 EXPORT_SYMBOL(lifox_chacha20_block);
 EXPORT_SYMBOL(lifox_chacha20_xor);
+EXPORT_SYMBOL(lifox_hchacha20);
+EXPORT_SYMBOL(lifox_math_selftest);
 EXPORT_SYMBOL(lifox_gf2m_random);
 EXPORT_SYMBOL(lifox_gf2m_identity);
 EXPORT_SYMBOL(lifox_gf2m_inv);
@@ -55,6 +67,7 @@ EXPORT_SYMBOL(lifox_cluster_init);
 EXPORT_SYMBOL(lifox_cluster_derive);
 EXPORT_SYMBOL(lifox_cluster_mutate);
 EXPORT_SYMBOL(lifox_pfr_health);
+EXPORT_SYMBOL(lifox_pfr_energy);
 EXPORT_SYMBOL(lifox_regularity_init);
 EXPORT_SYMBOL(lifox_regularity_update);
 EXPORT_SYMBOL(lifox_regularity_final);

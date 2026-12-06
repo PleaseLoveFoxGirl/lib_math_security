@@ -1,0 +1,35 @@
+make -C /lib/modules/6.12.118+deb13-amd64/build M=/root/lib_math_security-rebuild/lib_math/kernel modules
+make[1]: Entering directory '/usr/src/linux-headers-6.12.118+deb13-amd64'
+  CC [M]  /root/lib_math_security-rebuild/lib_math/kernel/lifox_math_ext.o
+  MODPOST /root/lib_math_security-rebuild/lib_math/kernel/Module.symvers
+  CC [M]  /root/lib_math_security-rebuild/lib_math/kernel/lifox_math_ext.mod.o
+  CC [M]  /root/lib_math_security-rebuild/lib_math/kernel/.module-common.o
+  LD [M]  /root/lib_math_security-rebuild/lib_math/kernel/lifox_math_ext.ko
+  BTF [M] /root/lib_math_security-rebuild/lib_math/kernel/lifox_math_ext.ko
+make[1]: Leaving directory '/usr/src/linux-headers-6.12.118+deb13-amd64'
+make -C /lib/modules/6.12.118+deb13-amd64/build M=/root/lib_math_security-rebuild/lib_security/kernel \
+	KBUILD_EXTRA_SYMBOLS=/root/lib_math_security-rebuild/lib_math/kernel/Module.symvers modules
+make[1]: Entering directory '/usr/src/linux-headers-6.12.118+deb13-amd64'
+  CC [M]  /root/lib_math_security-rebuild/lib_security/kernel/lifox_integrity.o
+  MODPOST /root/lib_math_security-rebuild/lib_security/kernel/Module.symvers
+  CC [M]  /root/lib_math_security-rebuild/lib_security/kernel/lifox_integrity.mod.o
+  CC [M]  /root/lib_math_security-rebuild/lib_security/kernel/.module-common.o
+  LD [M]  /root/lib_math_security-rebuild/lib_security/kernel/lifox_integrity.ko
+  BTF [M] /root/lib_math_security-rebuild/lib_security/kernel/lifox_integrity.ko
+make[1]: Leaving directory '/usr/src/linux-headers-6.12.118+deb13-amd64'
+lib_math/kernel/lifox_math_ext.ko:      ELF 64-bit LSB relocatable, x86-64, version 1 (SYSV), BuildID[sha1]=bf7a0bfde5a66de8007f82a40ac2ca1831d05875, with debug_info, not stripped
+lib_security/kernel/lifox_integrity.ko: ELF 64-bit LSB relocatable, x86-64, version 1 (SYSV), BuildID[sha1]=7b1171439c38f7c1e7ef0a582508cb2ac572df61, with debug_info, not stripped
+filename:       /root/lib_math_security-rebuild/lib_math/kernel/lifox_math_ext.ko
+description:    Lifox portable math core (kernel bridge)
+license:        GPL
+depends:        
+name:           lifox_math_ext
+retpoline:      Y
+vermagic:       6.12.118+deb13-amd64 SMP preempt mod_unload modversions 
+filename:       /root/lib_math_security-rebuild/lib_security/kernel/lifox_integrity.ko
+description:    Lifox portable security core (kernel bridge)
+license:        GPL
+depends:        lifox_math_ext
+name:           lifox_integrity
+retpoline:      Y
+vermagic:       6.12.118+deb13-amd64 SMP preempt mod_unload modversions 
