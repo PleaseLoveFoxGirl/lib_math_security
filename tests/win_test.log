@@ -1,0 +1,63 @@
+PASS KAT sha256/chacha20/poly1305
+PASS RNG os entropy
+PASS AEAD encrypt
+PASS AEAD roundtrip
+PASS AEAD tamper rejected
+PASS Hetero encode ADD
+PASS Hetero seal
+PASS Hetero open
+PASS Hetero roundtrip
+PASS Hetero encode m2
+PASS Hetero eval add
+PASS Hetero eval decode
+PASS Hetero additive homomorphism
+PASS Hetero encode XOR
+PASS Hetero encode XOR m2
+PASS Hetero XOR eval
+PASS Hetero XOR decode
+PASS Hetero XOR homomorphism
+PASS Scale encode
+PASS Scale eval
+PASS Scale decode
+PASS Scale additive homomorphism
+PASS Generic AEAD encrypt
+PASS Generic auto-decrypt AEAD
+PASS Generic fingerprint
+PASS Generic hetero encrypt
+PASS Generic auto-decrypt hetero
+PASS Sig keypair
+PASS Sig sign fp
+PASS Sig verify fp
+PASS Sig sign no-fp
+PASS Sig verify no-fp
+PASS Sig tamper rejected
+PASS Integrity public digest
+PASS Integrity public verify
+PASS Integrity damage localization
+PASS Integrity MAC
+PASS Integrity MAC verify
+PASS Integrity MAC tamper
+PASS File write input
+PASS File encrypt
+PASS File decrypt
+PASS File roundtrip
+PASS String encrypt
+PASS String roundtrip
+PASS Stream encrypt
+PASS Stream roundtrip
+PASS PFR sample
+PASS PFR random pass
+PASS PFR structured fail
+PASS GF2 random
+PASS GF2 inverse
+PASS GF2 multiply
+PASS GF2 A*A^-1=I
+PASS Tiler no short period
+PASS Tiler deterministic
+PASS Cluster deterministic
+PASS Cluster seed separation
+PASS Subset sampling
+PASS TC hash deterministic
+PASS TC hash domain separation
+ALL TESTS PASSED
+tag=15cc895d6fd22a371f4764b1074ef055
