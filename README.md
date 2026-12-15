@@ -10,6 +10,10 @@
   - SHA-256、ChaCha20、HChaCha20、CSPRNG 注入边界。
   - GF(2) 64×64 矩阵、PFR 定点能量、Thue–Morse 调度、簇调度。
   - MMR/综合征完整性摘要、Floyd 无放回子集采样、TC 风格组合器。
+- `lib_math/include/lifox_fourier.h`、`lib_math/src/lifox_fourier.c`
+  - 有界内存、回调驱动的离核 DFT；输入和输出可由文件或分页存储提供。
+  - `block_size` 只限制输出暂存区，不把超过内存容量的大数组整体载入。
+  - 这是数值变换/预处理工具，不是密码随机源、密钥生成器或安全证明。
 - `lib_security/include/lifox_security.h`、`lib_security/src/lifox_security.c`
   - XChaCha20-Poly1305、HMAC-SHA256、Poly1305。
   - 实验性加法/XOR 同态负载、v2 通用认证信封。
@@ -71,6 +75,14 @@ make windows-cross MINGW_CC=x86_64-w64-mingw32-gcc
 ```
 
 生成 `build/test_core.exe`、`build/test_io.exe`。本次在 Wine 10.0 中运行通过；**没有声称完成原生 Microsoft Windows 实测**。
+
+### 有界内存傅里叶变换
+
+`lifox_fourier_transform()` 接收按索引读取/写出的回调，并按 `block_size`
+分块计算 DFT。适合大数组不能整体驻留内存时的数值预处理；调用方必须保证
+读取回调在整个变换期间稳定，且不要让写回覆盖尚未读取的输入。该接口当前是
+正确性优先的 O(N²) 有界内存实现，不声称 FFT 级别的复杂度，也不用于改变
+OpenSSL/liboqs 的密钥、随机数或编码合同。
 
 ## 核心格式与语义
 
@@ -137,6 +149,7 @@ make windows-cross MINGW_CC=x86_64-w64-mingw32-gcc
 | 项目 | 实际结果 |
 |---|---|
 | 核心回归 | `CORE_RESULT failures=0` |
+| 有界内存傅里叶回归 | `test_fourier` 通过 |
 | 流/文件回归 | `IO_RESULT failures=0` |
 | libsodium 差分 | XChaCha20-Poly1305 218 组、Poly1305 18 组、ChaCha20 20 组，全部一致 |
 | ASan+UBSan | 核心、I/O、差分全部零失败 |
