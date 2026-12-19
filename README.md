@@ -42,7 +42,7 @@ apt-get install build-essential pkg-config libsodium-dev
 make check
 ```
 
-依次运行核心、I/O 和 libsodium 差分测试。`-Wall -Wextra -Wpedantic -Werror` 默认启用。
+依次运行核心、I/O 和 libsodium 差分测试。默认启用 `-Wall -Wextra -Wpedantic -Werror`；`make check` 也会编译 freestanding 对象并检查三个对象文件均已生成。
 
 ### Sanitizer 与 freestanding
 
@@ -51,7 +51,7 @@ make check-sanitize
 make freestanding
 ```
 
-`check-sanitize` 使用 ASan+UBSan 重跑核心、I/O、差分测试。`freestanding` 使用 `-DLIFOX_FREESTANDING -ffreestanding -fno-builtin -fno-stack-protector` 编译核心；文件和字符串适配被排除。安全对象中仅保留对数学模块符号的引用，不引入 libc 未解析符号。
+`check-sanitize` 使用 ASan+UBSan 重跑核心、I/O、差分测试。 freestanding 目标将数学核心、傅里叶模块和安全模块分别编译为独立对象，使用 `-DLIFOX_FREESTANDING -ffreestanding -fno-builtin -fno-stack-protector`；文件和字符串适配被排除。安全对象中仅保留对数学模块符号的引用，不引入 libc 未解析符号。
 
 ### Linux 内核模块
 
@@ -112,7 +112,7 @@ OpenSSL/liboqs 的密钥、随机数或编码合同。
 ### 实验性同态负载
 
 - 64 字节块，单个原始负载最多 1024 块（65536 字节）。
-- ADD 域支持模 \(2^{64}\) 加法和标量缩放；XOR 域支持 XOR 求值。
+- ADD 域支持模 \\(2^{64}\\) 加法和标量缩放；XOR 域支持 XOR 求值。
 - 标量 0、非法 flags、非规范长度、计数溢出、nonce/域不匹配均被拒绝。
 - 求值通过临时缓冲完成，支持安全别名；失败时不交付半成品输出。
 - **原始 payload 不带认证，不是成熟 FHE，也没有安全性形式化证明。** 需要完整性时必须使用 `lifox_hetero_seal/open` 或通用信封。
@@ -179,3 +179,12 @@ OpenSSL/liboqs 的密钥、随机数或编码合同。
 - 外部模块改用 `obj-m`，加入初始化自检、卸载入口、符号依赖和内核栈分配修正。
 
 详细语义以两个公开头文件及实现为准。
+
+## Maintenance log
+
+### 2026-12-19 — freestanding build rule correction
+
+- Changed `make freestanding` to compile `lifox_math.c`, `lifox_fourier.c`, and `lifox_security.c` into three distinct object files. The previous recipe passed both math translation units to one `-c ... -o` invocation, which does not produce separate objects with GCC-compatible drivers.
+- Made `make check` depend on `freestanding` and added non-empty-file checks for all three expected outputs. This makes the build-mode regression part of the normal check target.
+- Validation actually run for this maintenance change: source and Makefile review only. No compiler invocation or test suite was run in this environment; CI/build validation remains pending.
+- Remaining risks: the corrected rules have not yet been exercised with GCC, Clang, or a cross-compiler. This change does not establish that every translation unit is valid in freestanding mode, nor does it make any cryptographic security claim.

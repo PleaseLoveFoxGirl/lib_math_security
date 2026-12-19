@@ -47,22 +47,33 @@ $(BUILD)/test_differential: tests/test_differential.c $(LIBS)
 $(BUILD)/test_fourier: tests/test_fourier.c $(LIBS)
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(WARN) $< $(MATH_OBJS) $(SEC_OBJ) $(MATH_LIBS) -o $@
 
-check: all
+check: all freestanding
 	cd $(BUILD) && ./test_core
 	cd $(BUILD) && ./test_io
 	cd $(BUILD) && ./test_differential
 	cd $(BUILD) && ./test_fourier
+	test -s $(BUILD)/lifox_math-free.o
+	test -s $(BUILD)/lifox_fourier-free.o
+	test -s $(BUILD)/security-free.o
 
 check-sanitize:
 	$(MAKE) BUILD=build/sanitize \
 		CFLAGS="-O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer" \
 		check
 
-freestanding: | $(BUILD)
+freestanding: $(BUILD)/lifox_math-free.o $(BUILD)/lifox_fourier-free.o $(BUILD)/security-free.o
+
+$(BUILD)/lifox_math-free.o: lib_math/src/lifox_math.c $(HEADERS) | $(BUILD)
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(WARN) -DLIFOX_FREESTANDING \
-		-ffreestanding -fno-builtin -fno-stack-protector -c $(MATH_SRC) -o $(BUILD)/math-free.o
+		-ffreestanding -fno-builtin -fno-stack-protector -c $< -o $@
+
+$(BUILD)/lifox_fourier-free.o: lib_math/src/lifox_fourier.c lib_math/include/lifox_fourier.h | $(BUILD)
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(WARN) -DLIFOX_FREESTANDING \
-		-ffreestanding -fno-builtin -fno-stack-protector -c $(SEC_SRC) -o $(BUILD)/security-free.o
+		-ffreestanding -fno-builtin -fno-stack-protector -c $< -o $@
+
+$(BUILD)/security-free.o: $(SEC_SRC) $(HEADERS) | $(BUILD)
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(WARN) -DLIFOX_FREESTANDING \
+		-ffreestanding -fno-builtin -fno-stack-protector -c $< -o $@
 
 kernel:
 	$(MAKE) -C $(KDIR) M=$(CURDIR)/lib_math/kernel modules
